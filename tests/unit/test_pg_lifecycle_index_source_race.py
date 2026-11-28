@@ -144,17 +144,105 @@ def test_index_source_requeues_a_source_that_lost_a_lock_conflict(harness, sqlst
     assert out["status"] == "retrying_or_failed"
 
 
-def test_a_lock_conflict_before_the_claim_is_not_requeued(harness):
-    """Only the owner of the row may re-queue it."""
+@pytest.fixture
+def unclaimed(harness):
+    """index_source with Celery's retry stubbed: it raises a sentinel instead of
+    re-sending the message, and records its arguments."""
     monkeypatch, requeue, failed = harness
+
+    class _Retried(Exception):
+        pass
+
+    retry = MagicMock(side_effect=_Retried())
+    monkeypatch.setattr(indexing.index_source, "retry", retry)
+    fail_pending = MagicMock(return_value=1)
+    monkeypatch.setattr(indexing, "_fail_unclaimed_pending", fail_pending)
+    return monkeypatch, requeue, failed, retry, fail_pending, _Retried
+
+
+@pytest.mark.parametrize(("sqlstate", "message"), LOCK_CONFLICTS)
+def test_a_lock_conflict_at_the_claim_retries_the_task_without_touching_the_row(
+    unclaimed, sqlstate, message
+):
+    """A deadlock or lock timeout before the claim -- another transaction, such as
+    a knowledge base being deleted (dropping a foreign key locks the table it
+    references), was in the way -- says nothing about the source. Left alone the
+    row would stay 'pending' for good: the watchdog sweeps only 'indexing' rows.
+    The task runs again (Celery's retry re-sends this same message); the row is
+    not written, since this task never owned it, and the attempts bound is not
+    spent, since nothing was claimed."""
+    monkeypatch, requeue, failed, retry, fail_pending, retried = unclaimed
+    monkeypatch.setattr(
+        indexing, "_claim_indexed_source", MagicMock(side_effect=_operational(sqlstate, message))
+    )
+
+    with pytest.raises(retried):
+        indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    retry.assert_called_once()
+    assert retry.call_args.kwargs["countdown"] == indexing.MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS
+    assert retry.call_args.kwargs["max_retries"] == indexing.PRECLAIM_CONFLICT_MAX_RETRIES
+    requeue.assert_not_called()
+    failed.assert_not_called()
+    fail_pending.assert_not_called()
+
+
+def test_a_lock_conflict_in_a_read_before_the_claim_retries_the_task(unclaimed):
+    """The same for the reads before the claim (seen in production: the source
+    read lost a deadlock to a knowledge base delete)."""
+    monkeypatch, _requeue, _failed, retry, fail_pending, retried = unclaimed
+
+    def _raise(_id):
+        raise _operational("40P01", "deadlock detected")
+
+    monkeypatch.setattr(indexing, "get_source", _raise)
+
+    with pytest.raises(retried):
+        indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    retry.assert_called_once()
+    fail_pending.assert_not_called()
+
+
+def test_a_lock_conflict_before_the_claim_fails_the_pending_row_once_retries_run_out(unclaimed):
+    """Past the bound the row is failed -- only while still 'pending', so a row a
+    sibling task has claimed meanwhile is left to it -- with a message naming the
+    cause, so it can be retried instead of waiting forever."""
+    monkeypatch, requeue, failed, retry, fail_pending, _retried = unclaimed
     monkeypatch.setattr(
         indexing,
         "_claim_indexed_source",
         MagicMock(side_effect=_operational("40P01", "deadlock detected")),
     )
+    indexing.index_source.push_request(retries=indexing.PRECLAIM_CONFLICT_MAX_RETRIES)
+    try:
+        out = indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+    finally:
+        indexing.index_source.pop_request()
+
+    retry.assert_not_called()
+    fail_pending.assert_called_once()
+    assert fail_pending.call_args.args[0] == IS_ID
+    assert "lock" in fail_pending.call_args.args[1]
+    requeue.assert_not_called()
+    failed.assert_not_called()
+    assert out["status"] == "error"
+
+
+def test_another_error_before_the_claim_still_leaves_the_row_alone(unclaimed):
+    """Only lock conflicts are retried: any other pre-claim failure keeps the old
+    behaviour (logged, row untouched, recovered by a manual re-index)."""
+    monkeypatch, requeue, failed, retry, fail_pending, _retried = unclaimed
+    monkeypatch.setattr(
+        indexing,
+        "_claim_indexed_source",
+        MagicMock(side_effect=_operational("57014", "canceling statement due to user request")),
+    )
 
     indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
 
+    retry.assert_not_called()
+    fail_pending.assert_not_called()
     requeue.assert_not_called()
     failed.assert_not_called()
 

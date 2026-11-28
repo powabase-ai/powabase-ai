@@ -58,6 +58,15 @@ MAX_ATTEMPTS = int(os.getenv("INDEXING_MAX_ATTEMPTS", "3"))
 # before its first retry.
 MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS = 10
 
+# How many times index_source runs again, MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS
+# apart, when it loses a lock conflict BEFORE claiming its row -- a deadlock or
+# lock timeout against another transaction holding ai.sources or
+# ai.knowledge_bases (a knowledge base being deleted drops foreign keys, which
+# locks the tables they reference). Nothing was claimed, so the attempts bound is
+# untouched; this is the separate bound for that case (Celery's retry count, which
+# only this path uses). About two minutes of conflicts, then the row is failed.
+PRECLAIM_CONFLICT_MAX_RETRIES = int(os.getenv("INDEXING_PRECLAIM_CONFLICT_RETRIES", "12"))
+
 # Indexing strategy -> billing action, per the credits catalog seeded in
 # migration 0006_credit_ledger. ``full_document`` is not in the catalog as a
 # distinct action; it bills as ``indexing_chunkembed`` (the closest match —
@@ -485,7 +494,9 @@ def _log_unclaimed_failure(indexed_source_id: str) -> None:
 
     The row therefore stays as it was -- typically 'pending', which the orphan
     reconciler does not sweep (it only looks at 'indexing'). A manual re-index
-    recovers it. Call from inside the except block so exc_info has a traceback.
+    recovers it. A lock conflict before the claim does not come here first:
+    index_source runs again for it (PRECLAIM_CONFLICT_MAX_RETRIES). Call from
+    inside the except block so exc_info has a traceback.
     """
     logger.warning(
         "index_source: raised before claiming %s; leaving row untouched "
@@ -493,6 +504,29 @@ def _log_unclaimed_failure(indexed_source_id: str) -> None:
         indexed_source_id,
         exc_info=True,
     )
+
+
+def _fail_unclaimed_pending(indexed_source_id: str, message: str) -> int:
+    """Fail a row this task never claimed, only while it is still 'pending'.
+
+    For a source whose task kept losing lock conflicts before its claim, past
+    PRECLAIM_CONFLICT_MAX_RETRIES: left 'pending' it would wait forever (the
+    watchdog sweeps only 'indexing' rows). Fenced on status, not ownership,
+    like the watchdog's terminal write: no task owns a 'pending' row, and a row
+    a sibling claimed meanwhile ('indexing') is left to it.
+
+    Commits. Returns rows matched (1 = failed, 0 = moved on meanwhile).
+    """
+    result = db.session.execute(
+        text(f"""
+            UPDATE "{AI_SCHEMA}".indexed_sources
+            SET index_status = 'failed', error_message = :msg
+            WHERE id = :id AND index_status = 'pending'
+        """),
+        {"id": indexed_source_id, "msg": message},
+    )
+    db.session.commit()
+    return result.rowcount
 
 
 def _handle_storage_error(
@@ -2042,8 +2076,10 @@ def _run_index_body(
     }
 
 
-# No max_retries/default_retry_delay: this task never calls self.retry. Its
-# only retry budget is MAX_ATTEMPTS, spent through the claim's attempts counter.
+# No max_retries/default_retry_delay: once it has claimed its row this task never
+# calls self.retry; that budget is MAX_ATTEMPTS, spent through the claim's attempts
+# counter. The one self.retry is for a lock conflict BEFORE the claim, bounded by
+# PRECLAIM_CONFLICT_MAX_RETRIES, where no attempt was spent.
 @celery_app.task(bind=True)
 @billing.task_context
 def index_source(
@@ -2263,6 +2299,44 @@ def index_source(
                 countdown=MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS,
             )
             return {"status": "retrying_or_failed", "source_id": source_id}
+        if not claimed and indexed_source_id and pg_bm25_index.is_lock_conflict(exc):
+            # Lost a deadlock or lock timeout before the claim, to a knowledge base
+            # being deleted, typically. Run this same task again: it re-sends this
+            # message (not the row's re-queue, which only an owner may do), writes
+            # nothing, and spends no attempt. Past the bound, fail the row if it is
+            # still 'pending' instead of leaving it there for good.
+            db.session.rollback()
+            sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+            retries = self.request.retries or 0
+            if retries < PRECLAIM_CONFLICT_MAX_RETRIES:
+                logger.warning(
+                    "Indexing of source %s in KB %s lost a lock conflict before its claim "
+                    "(SQLSTATE %s); running again in %d s (%d of %d): %s",
+                    source_id,
+                    knowledge_base_id,
+                    sqlstate,
+                    MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS,
+                    retries + 1,
+                    PRECLAIM_CONFLICT_MAX_RETRIES,
+                    pg_bm25_index.first_error_line(exc),
+                )
+                raise self.retry(
+                    exc=exc,
+                    countdown=MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS,
+                    max_retries=PRECLAIM_CONFLICT_MAX_RETRIES,
+                )
+            message = (
+                f"Indexing could not start: it kept losing a database lock conflict "
+                f"(SQLSTATE {sqlstate}) after {retries + 1} tries. Retry indexing this source."
+            )
+            if not _fail_unclaimed_pending(indexed_source_id, message):
+                _log_unclaimed_failure(indexed_source_id)
+            return {
+                "status": "error",
+                "source_id": source_id,
+                "knowledge_base_id": knowledge_base_id,
+                "error": message,
+            }
         logger.error(f"Indexing failed for source {source_id}", exc_info=True)
         db.session.rollback()  # Discard partial indexing data
         if indexed_source_id:
