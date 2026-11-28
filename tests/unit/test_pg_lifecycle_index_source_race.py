@@ -10,6 +10,7 @@ re-queue it.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import psycopg
@@ -144,19 +145,216 @@ def test_index_source_requeues_a_source_that_lost_a_lock_conflict(harness, sqlst
     assert out["status"] == "retrying_or_failed"
 
 
-def test_a_lock_conflict_before_the_claim_is_not_requeued(harness):
-    """Only the owner of the row may re-queue it."""
+@pytest.fixture
+def unclaimed(harness):
+    """index_source with Celery's retry stubbed (it raises a sentinel instead of
+    re-sending the message, and records its arguments) and the give-up write and
+    the old unclaimed log mocked."""
     monkeypatch, requeue, failed = harness
-    monkeypatch.setattr(
-        indexing,
-        "_claim_indexed_source",
-        MagicMock(side_effect=_operational("40P01", "deadlock detected")),
+
+    class _Retried(Exception):
+        pass
+
+    retry = MagicMock(side_effect=_Retried())
+    monkeypatch.setattr(indexing.index_source, "retry", retry)
+    fail_pending = MagicMock(return_value=1)
+    monkeypatch.setattr(indexing, "_fail_unclaimed_pending", fail_pending)
+    log_unclaimed = MagicMock()
+    monkeypatch.setattr(indexing, "_log_unclaimed_failure", log_unclaimed)
+    return SimpleNamespace(
+        monkeypatch=monkeypatch,
+        requeue=requeue,
+        failed=failed,
+        retry=retry,
+        fail_pending=fail_pending,
+        log_unclaimed=log_unclaimed,
+        Retried=_Retried,
     )
+
+
+def _claim_raises(u, sqlstate="40P01", message="deadlock detected"):
+    u.monkeypatch.setattr(
+        indexing, "_claim_indexed_source", MagicMock(side_effect=_operational(sqlstate, message))
+    )
+
+
+def _run_at(retries, **kwargs):
+    """index_source.run as the ``retries``-th retry of its message."""
+    indexing.index_source.push_request(retries=retries)
+    try:
+        return indexing.index_source.run(KB, SRC, **kwargs)
+    finally:
+        indexing.index_source.pop_request()
+
+
+@pytest.mark.parametrize(("sqlstate", "message"), LOCK_CONFLICTS)
+def test_a_lock_conflict_at_the_claim_retries_the_task_without_touching_the_row(
+    unclaimed, sqlstate, message
+):
+    """A deadlock or lock timeout before the claim -- another transaction, such as
+    a knowledge base being deleted (dropping a foreign key locks the table it
+    references), was in the way -- says nothing about the source. Left alone the
+    row would stay 'pending' for good: the watchdog sweeps only 'indexing' rows.
+    The task runs again (Celery's retry re-sends this same message) and writes
+    nothing; that no attempt is spent is shown against Postgres in
+    tests/test_index_source_retry.py."""
+    u = unclaimed
+    _claim_raises(u, sqlstate, message)
+
+    with pytest.raises(u.Retried):
+        indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    u.retry.assert_called_once()
+    assert u.retry.call_args.kwargs["countdown"] == indexing.MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS
+    assert u.retry.call_args.kwargs["max_retries"] == indexing.PRECLAIM_CONFLICT_MAX_RETRIES
+    u.requeue.assert_not_called()
+    u.failed.assert_not_called()
+    u.fail_pending.assert_not_called()
+
+
+def test_a_lock_conflict_in_a_read_before_the_claim_retries_the_task(unclaimed):
+    """The same for the reads before the claim (seen in production: the source
+    read lost a deadlock to a knowledge base delete)."""
+    u = unclaimed
+
+    def _raise(_id):
+        raise _operational("40P01", "deadlock detected")
+
+    u.monkeypatch.setattr(indexing, "get_source", _raise)
+
+    with pytest.raises(u.Retried):
+        indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    u.retry.assert_called_once()
+    u.fail_pending.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "message"),
+    [
+        ("57014", "canceling statement due to statement timeout"),
+        ("40001", "could not serialize access due to concurrent update"),
+        ("57P01", "terminating connection due to administrator command"),
+    ],
+)
+def test_any_transient_db_error_before_the_claim_retries_the_task(unclaimed, sqlstate, message):
+    """Not only lock conflicts: every SQLSTATE pg_bm25_index treats as transient."""
+    u = unclaimed
+    _claim_raises(u, sqlstate, message)
+
+    with pytest.raises(u.Retried):
+        indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    u.retry.assert_called_once()
+
+
+def test_the_last_retry_still_retries(unclaimed):
+    u = unclaimed
+    _claim_raises(u)
+
+    with pytest.raises(u.Retried):
+        _run_at(indexing.PRECLAIM_CONFLICT_MAX_RETRIES - 1, indexed_source_id=IS_ID)
+
+    u.retry.assert_called_once()
+    u.fail_pending.assert_not_called()
+
+
+def test_out_of_retries_the_pending_row_is_failed_with_the_cause(unclaimed, caplog):
+    """Past the bound the row is failed (fenced: see _fail_unclaimed_pending and the
+    store tests) with a message naming the cause, and an ERROR names the row."""
+    u = unclaimed
+    _claim_raises(u)
+
+    with caplog.at_level("ERROR"):
+        out = _run_at(indexing.PRECLAIM_CONFLICT_MAX_RETRIES, indexed_source_id=IS_ID)
+
+    u.retry.assert_not_called()
+    u.fail_pending.assert_called_once()
+    assert u.fail_pending.call_args.args[0] == IS_ID
+    assert "transient database error" in u.fail_pending.call_args.args[1]
+    assert "SQLSTATE 40P01" in u.fail_pending.call_args.args[1]
+    u.log_unclaimed.assert_not_called()
+    u.requeue.assert_not_called()
+    u.failed.assert_not_called()
+    assert out["status"] == "error"
+    assert any(
+        "gave up on row" in r.getMessage() and IS_ID in r.getMessage() for r in caplog.records
+    )
+
+
+def test_a_row_that_moved_on_meanwhile_is_left_alone_and_logged_as_such(unclaimed, caplog):
+    u = unclaimed
+    u.fail_pending.return_value = 0
+    _claim_raises(u)
+
+    with caplog.at_level("INFO"):
+        out = _run_at(indexing.PRECLAIM_CONFLICT_MAX_RETRIES, indexed_source_id=IS_ID)
+
+    u.log_unclaimed.assert_not_called()  # not "a manual re-index recovers it"
+    assert any("no longer pending" in r.getMessage() for r in caplog.records)
+    assert out["status"] == "error"
+
+
+def test_a_failing_give_up_write_does_not_escape(unclaimed, caplog):
+    """The write runs under the same contention: if it raises, the task still ends
+    cleanly and says the row needs a manual re-index."""
+    u = unclaimed
+    u.fail_pending.side_effect = _operational("40P01", "deadlock detected")
+    _claim_raises(u)
+
+    with caplog.at_level("ERROR"):
+        out = _run_at(indexing.PRECLAIM_CONFLICT_MAX_RETRIES, indexed_source_id=IS_ID)
+
+    assert out["status"] == "error"
+    assert any("needs a manual re-index" in r.getMessage() for r in caplog.records)
+
+
+def test_a_retry_that_cannot_be_queued_gives_up_at_once(unclaimed):
+    """Celery's retry raises Reject when it cannot publish, and the message is then
+    dropped: with nothing left to run, the row is failed instead of stranded."""
+    from celery.exceptions import Reject
+
+    u = unclaimed
+    u.retry.side_effect = Reject("broker down", requeue=False)
+    _claim_raises(u)
+
+    out = indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
+
+    u.fail_pending.assert_called_once()
+    assert "could not be queued" in u.fail_pending.call_args.args[1]
+    assert out["status"] == "error"
+
+
+def test_without_an_indexed_source_id_it_still_retries(unclaimed):
+    u = unclaimed
+    _claim_raises(u)
+    u.monkeypatch.setattr(indexing, "db", MagicMock())
+
+    def _raise(_id):
+        raise _operational("40P01", "deadlock detected")
+
+    u.monkeypatch.setattr(indexing, "get_source", _raise)
+
+    with pytest.raises(u.Retried):
+        indexing.index_source.run(KB, SRC)
+
+    u.retry.assert_called_once()
+
+
+def test_a_permanent_error_before_the_claim_still_leaves_the_row_alone(unclaimed):
+    """Only transient database errors are retried: any other pre-claim failure keeps
+    the old behaviour (logged, row untouched, recovered by a manual re-index).
+    Failing such rows too is a separate change."""
+    u = unclaimed
+    _claim_raises(u, "42703", 'column "nope" does not exist')
 
     indexing.index_source.run(KB, SRC, indexed_source_id=IS_ID)
 
-    requeue.assert_not_called()
-    failed.assert_not_called()
+    u.retry.assert_not_called()
+    u.fail_pending.assert_not_called()
+    u.requeue.assert_not_called()
+    u.failed.assert_not_called()
+    u.log_unclaimed.assert_called_once_with(IS_ID)
 
 
 # ---------------------------------------------------------------------------

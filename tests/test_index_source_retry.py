@@ -1,6 +1,10 @@
-"""StorageError folds into the single attempts bound; no self.retry."""
+"""StorageError folds into the single attempts bound; no self.retry once claimed.
+
+Also, against Postgres, the give-up write for a row whose task failed before
+its claim (_retry_unclaimed / _fail_unclaimed_pending)."""
 import uuid
 
+import pytest
 from sqlalchemy import text
 
 from agentic_project_service.db import db
@@ -177,3 +181,121 @@ def test_a_requeue_with_a_countdown_is_delayed_and_keeps_every_argument(
         countdown=10,
     )
     assert row.index_status == "pending"
+
+
+# ---------------------------------------------------------------------------
+# A row whose task failed before its claim (_retry_unclaimed): the give-up
+# write, against Postgres.
+# ---------------------------------------------------------------------------
+
+
+def _seed(app, kb_id, status, *, dispatched_ago_seconds=3600, attempts=0):
+    src_id, is_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with app.app_context():
+        db.session.execute(
+            text("""INSERT INTO ai.sources (id, name, file_type, storage_path, extraction_status)
+                    VALUES (:id, 's', 'application/pdf', 'sources/s.pdf', 'extracted')"""),
+            {"id": src_id},
+        )
+        db.session.execute(
+            text("""INSERT INTO ai.indexed_sources
+                    (id, knowledge_base_id, source_id, index_status, attempts, last_dispatched_at)
+                    VALUES (:id, :kb, :src, :st, :att,
+                            NOW() - make_interval(secs => :ago))"""),
+            {
+                "id": is_id,
+                "kb": kb_id,
+                "src": src_id,
+                "st": status,
+                "att": attempts,
+                "ago": dispatched_ago_seconds,
+            },
+        )
+        db.session.commit()
+    return src_id, is_id
+
+
+def _row(app, is_id):
+    """Read back through a fresh connection: proves the write committed."""
+    with app.app_context(), db.engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT index_status, error_message, attempts "
+                "FROM ai.indexed_sources WHERE id = :id"
+            ),
+            {"id": is_id},
+        ).fetchone()
+
+
+def test_give_up_fails_a_pending_row(app, test_knowledge_base):
+    from agentic_project_service.tasks import indexing
+
+    _, is_id = _seed(app, test_knowledge_base["id"], "pending")
+    with app.app_context():
+        assert indexing._fail_unclaimed_pending(is_id, "could not start") == 1
+    row = _row(app, is_id)
+    assert (row.index_status, row.error_message) == ("failed", "could not start")
+
+
+@pytest.mark.parametrize("status", ["indexing", "indexed", "cancelled", "failed"])
+def test_give_up_leaves_a_row_that_moved_on(app, test_knowledge_base, status):
+    """Claimed by a sibling, finished, cancelled or already failed: not this
+    chain's to write."""
+    from agentic_project_service.tasks import indexing
+
+    _, is_id = _seed(app, test_knowledge_base["id"], status)
+    with app.app_context():
+        assert indexing._fail_unclaimed_pending(is_id, "could not start") == 0
+    assert _row(app, is_id).index_status == status
+
+
+def test_give_up_leaves_a_row_dispatched_again_recently(app, test_knowledge_base):
+    """A re-index resets the row to 'pending' with no status predicate and sends a
+    fresh task; the chain that gives up meanwhile must not fail it under that task."""
+    from agentic_project_service.tasks import indexing
+
+    _, is_id = _seed(app, test_knowledge_base["id"], "pending", dispatched_ago_seconds=5)
+    with app.app_context():
+        assert indexing._fail_unclaimed_pending(is_id, "could not start") == 0
+    assert _row(app, is_id).index_status == "pending"
+
+
+def test_the_task_rolls_back_then_fails_the_row_spending_no_attempt(
+    app, test_knowledge_base, mocker
+):
+    """The full path: the claim's statement aborts the transaction and the claim
+    raises a lock timeout on the last retry. The handler rolls back before its
+    write (else the write would fail on the aborted transaction), fails the row,
+    and leaves attempts at 0: nothing was claimed."""
+    from sqlalchemy.exc import DBAPIError, OperationalError
+
+    from agentic_project_service.tasks import indexing
+
+    src_id, is_id = _seed(app, test_knowledge_base["id"], "pending")
+
+    class _Orig(Exception):
+        sqlstate = "55P03"
+
+    def _claim(*_a):
+        with pytest.raises(DBAPIError):
+            db.session.execute(text("SELECT 1/0"))  # leaves the transaction aborted
+        raise OperationalError("UPDATE ai.indexed_sources ...", {}, _Orig("lock timeout"))
+
+    mocker.patch.object(indexing, "_claim_indexed_source", side_effect=_claim)
+    retry = mocker.patch.object(indexing.index_source, "retry")
+
+    with app.app_context():
+        indexing.index_source.push_request(retries=indexing.PRECLAIM_CONFLICT_MAX_RETRIES)
+        try:
+            out = indexing.index_source.run(
+                test_knowledge_base["id"], src_id, indexed_source_id=is_id
+            )
+        finally:
+            indexing.index_source.pop_request()
+
+    retry.assert_not_called()
+    assert out["status"] == "error"
+    row = _row(app, is_id)
+    assert row.index_status == "failed"
+    assert "SQLSTATE 55P03" in row.error_message
+    assert row.attempts == 0
