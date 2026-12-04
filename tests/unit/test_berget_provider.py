@@ -2,9 +2,8 @@
 
 Berget (EU-hosted, OpenAI-compatible) has no provider of its own in litellm.
 powabase-agentic registers ``berget`` as an openai_like provider plus the two
-models below; ``tests/conftest.py`` stands that registration in when the
-installed agentic predates it (tests/support/berget_registration.py), so these
-tests run against litellm's real resolution, cost and capability lookups.
+models below (powabase-agentic >= 0.8.0), so these tests run against
+litellm's real resolution, cost and capability lookups.
 """
 
 from __future__ import annotations
