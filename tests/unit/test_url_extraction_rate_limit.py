@@ -41,7 +41,6 @@ def status_calls(monkeypatch):
         url_mod,
         "get_setting",
         lambda k: {
-            "FIRECRAWL_API_BASE": "https://example.invalid/v1",
             "FIRECRAWL_RATE_LIMIT_PER_MINUTE": 30,
             "URL_IMPORT_MAX_IMAGES_PER_PAGE": 0,
             "URL_IMPORT_IMAGE_MAX_SIZE_MB": 1,

@@ -676,8 +676,7 @@ def _stub_url_extraction(monkeypatch, url_mod, mock_db_session):
     )
     monkeypatch.setattr(url_mod, "update_source_status", lambda *a, **kw: None)
     monkeypatch.setattr(url_mod, "update_source_extraction_result", lambda *a, **kw: None)
-    # FIRECRAWL_API_KEY is platform-paid env-injected (read from os.environ);
-    # FIRECRAWL_API_BASE remains a tenant-configurable setting.
+    # FIRECRAWL_API_KEY and the endpoint are platform env, read from os.environ.
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fake-key")
     monkeypatch.setattr(
         url_mod, "get_setting", lambda k: "fake-key" if k.startswith("FIRECRAWL") else 1

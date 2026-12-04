@@ -480,7 +480,6 @@ class TestImportUrlNotAffectedByContentDedup:
             "agentic_project_service.routes.sources.get_setting",
             side_effect=lambda key: {
                 "URL_IMPORT_MAX_PAGES": 100,
-                "FIRECRAWL_API_BASE": "https://api.firecrawl.dev",
             }.get(key),
         )
         mocker.patch(

@@ -16,7 +16,6 @@ def _env(monkeypatch):
         builtin_mod,
         "get_setting",
         lambda k: {
-            "FIRECRAWL_API_BASE": "https://example.invalid/v1",
             "FIRECRAWL_RATE_LIMIT_PER_MINUTE": 30,
             "EXA_RATE_LIMIT_PER_MINUTE": 60,
             "WEB_SCRAPE_MAX_CHARS": 200000,

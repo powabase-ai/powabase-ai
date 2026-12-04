@@ -7,7 +7,6 @@ import agentic_project_service.routes.sources as sources_mod
 
 def _settings(key):
     return {
-        "FIRECRAWL_API_BASE": "https://example.invalid/v1",
         "FIRECRAWL_RATE_LIMIT_PER_MINUTE": 30,
     }[key]
 
