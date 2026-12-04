@@ -836,6 +836,49 @@ class TestChatStyleKillSwitchFallback:
         assert [e["content"] for e in chunk_events] == ["A", "B"]
 
 
+class TestChatStyleKeepalive:
+    """A reasoning model streamed without tools yields nothing until it
+    finishes thinking. The response must keep sending SSE comment frames in
+    the meantime, or a proxy's idle timeout (commonly 60 s) closes the
+    connection mid-body."""
+
+    def test_a_silent_model_gets_keepalives_before_its_first_chunk(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        import time
+
+        from agentic_project_service.services import stream_pump
+
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        monkeypatch.setattr(stream_pump, "KEEPALIVE_INTERVAL_SECONDS", 0.02)
+        inner = _chat_stream_factory(["after ", "thinking"])
+
+        def slow_stream(self, messages, **kwargs):
+            time.sleep(0.3)  # "reasoning": no chunk, no delta
+            return (yield from inner(self, messages, **kwargs))
+
+        with patch("agentic.agent.agent.Agent.stream", slow_stream):
+            resp = client.post(
+                f"/api/agents/{chat_agent_id}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=True,
+            )
+            assert resp.status_code == 200
+
+        body = resp.get_data()
+        assert _has_keepalive_comment(body)
+        assert body.index(b": keepalive") < body.index(b'"content_delta"')
+        events = _parse_sse_events(body)
+        assert [e["delta"] for e in events if e.get("event") == "content_delta"] == [
+            "after ",
+            "thinking",
+        ]
+        (complete,) = [e for e in events if e.get("event") == "complete"]
+        assert complete["content"] == "after thinking"
+        assert complete["status"] == "completed"
+
+
 class TestChatStyleBackgroundFinish:
     """When a client disconnects mid-stream, _finish_run_in_background must
     still persist the terminal `reasoning` event so the pill's expanded
