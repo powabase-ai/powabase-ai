@@ -48,6 +48,7 @@ def test_endpoint_returns_providers_for_each_set_env(_jwt, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("BERGET_API_KEY", raising=False)
     with _make_test_app().test_client() as client:
         resp = client.get(BASE, headers=_auth_headers())
     assert resp.status_code == 200
@@ -57,7 +58,13 @@ def test_endpoint_returns_providers_for_each_set_env(_jwt, monkeypatch):
 
 @_AUTH_PATCH
 def test_endpoint_returns_empty_when_no_env_keys(_jwt, monkeypatch):
-    for env in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"):
+    for env in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "BERGET_API_KEY",
+    ):
         monkeypatch.delenv(env, raising=False)
     with _make_test_app().test_client() as client:
         resp = client.get(BASE, headers=_auth_headers())

@@ -60,7 +60,12 @@ dependencies = [
     # and repeated thinking text on signature deltas) and registers the
     # picker models newer than litellm's bundled cost map. Older releases
     # break on litellm 1.103.
-    "powabase-agentic[rerankers]>=0.6.0",
+    # Floor at 0.8.0: it registers the Berget AI provider (`berget/...` ids,
+    # BERGET_API_KEY / BERGET_API_BASE) and its two models with litellm,
+    # exports BERGET_MODEL_IDS (settings_registry imports it), and makes
+    # reasoning_call_kwargs allow-list reasoning_effort, which litellm would
+    # otherwise drop for berget. Re-lock once 0.8.0 is published.
+    "powabase-agentic[rerankers]>=0.8.0",
     "pglast>=8.4",
 ]
 
