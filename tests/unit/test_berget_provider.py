@@ -237,18 +237,15 @@ def test_validate_403_is_hard_fail(no_berget_env):
     [
         _berget_error("insufficient_funds", "Your wallet is empty.", "insufficient_quota"),
         _berget_error(None, "Payment required.", "insufficient_quota"),
-        "payment required",  # not JSON
     ],
-    ids=["other-code", "no-code", "no-json"],
+    ids=["other-code", "no-code"],
 )
 def test_validate_other_402_is_valid_with_warning(no_berget_env, caplog, body):
-    """Berget checks the key first: any 402 but WALLET_NOT_SETUP means the key
-    authenticated and the account can't pay right now. The key is stored as
-    valid (so BYOK keeps winning once it is topped up), with a warning."""
-    if isinstance(body, dict):
-        responses.post(CHAT_URL, json=body, status=402)
-    else:
-        responses.post(CHAT_URL, body=body, status=402)
+    """Berget checks the key first: a JSON 402 error other than
+    WALLET_NOT_SETUP means the key authenticated and the account can't pay
+    right now. The key is stored as valid (so BYOK keeps winning once it is
+    topped up), with a warning."""
+    responses.post(CHAT_URL, json=body, status=402)
 
     with caplog.at_level(logging.WARNING, logger="agentic_project_service"):
         result = validate_provider_key("berget", "real-but-broke")
@@ -283,6 +280,76 @@ def test_validate_probe_400_404_is_valid_and_logged_as_error(no_berget_env, capl
     assert any(
         r.levelno == logging.ERROR and "probe is broken" in r.getMessage() for r in caplog.records
     )
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"body": "Payment Required", "content_type": "text/plain"},
+        {"json": {"message": "Payment required"}},
+    ],
+    ids=["not-json", "no-error-object"],
+)
+def test_validate_402_without_berget_error_is_soft_fail(no_berget_env, kwargs):
+    """A 402 that isn't Berget's JSON error (a proxy, a wrong base) says
+    nothing about the key: soft fail, not valid and not rejected."""
+    responses.post(CHAT_URL, status=402, **kwargs)
+
+    result = validate_provider_key("berget", "some-key")
+
+    assert result.ok is False
+    assert result.provider_status == 402
+    assert not is_hard_fail(result)
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("status", "kwargs"),
+    [
+        # What api.berget.ai answers, for any key, when BERGET_API_BASE lacks
+        # /v1 (POST https://api.berget.ai/chat/completions, seen 2026-12-04).
+        (404, {"body": "Not Found", "content_type": "text/plain; charset=utf-8"}),
+        (404, {"json": _berget_error("not_found", "Not found")}),
+        (400, {"json": _berget_error("context_length_exceeded", "Too long")}),
+        (400, {"json": _berget_error(None, "body/reasoning_effort Invalid option")}),
+        (400, {"body": "Bad Request", "content_type": "text/plain"}),
+    ],
+    ids=["404-plain-text", "404-other-code", "400-other-code", "400-no-code", "400-plain-text"],
+)
+def test_validate_400_404_without_probe_broken_code_is_soft_fail(
+    no_berget_env, caplog, status, kwargs
+):
+    """Only 404 model_not_found / 400 VALIDATION_ERROR prove the key
+    authenticated. Anything else (e.g. the plain-text 404 a base URL without
+    /v1 gets) is a soft fail, logged at ERROR pointing at BERGET_API_BASE."""
+    responses.post(CHAT_URL, status=status, **kwargs)
+
+    with caplog.at_level(logging.ERROR, logger="agentic_project_service"):
+        result = validate_provider_key("berget", "garbage")
+
+    assert result.ok is False
+    assert result.provider_status == status
+    assert not is_hard_fail(result)
+    assert any(
+        r.levelno == logging.ERROR and "BERGET_API_BASE" in r.getMessage() for r in caplog.records
+    )
+
+
+@responses.activate
+def test_validate_wrong_berget_api_base_does_not_accept_any_key(monkeypatch):
+    monkeypatch.setenv("BERGET_API_BASE", "https://api.berget.ai")
+    responses.post(
+        "https://api.berget.ai/chat/completions",
+        body="Not Found",
+        status=404,
+        content_type="text/plain; charset=utf-8",
+    )
+
+    result = validate_provider_key("berget", "garbage")
+
+    assert result.ok is False
+    assert not is_hard_fail(result)
 
 
 @responses.activate
@@ -345,8 +412,9 @@ def test_soft_failed_byok_row_is_ignored_and_env_key_runs_the_model(monkeypatch)
     """Pins today's resolver behaviour: a soft fail (429/5xx/timeout) stores the
     BYOK row with is_valid=False, and the resolver reads only valid rows, so a
     pod that also has BERGET_API_KEY runs the project on the platform key until
-    the user re-saves the BYOK key. (A 400/404/other-402 no longer lands here:
-    those now count as valid.)"""
+    the user re-saves the BYOK key. (Berget's own 404 model_not_found / 400
+    VALIDATION_ERROR / JSON 402 other than WALLET_NOT_SETUP don't land here:
+    those count as valid.)"""
     rows = [
         SimpleNamespace(provider="berget", api_key_encrypted="byok-berget-key", is_valid=False),
         SimpleNamespace(provider="openai", api_key_encrypted="sk-openai", is_valid=True),
