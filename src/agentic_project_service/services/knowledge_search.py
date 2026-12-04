@@ -269,6 +269,29 @@ def _post_retrieval_charge(action: str, request_id: str, *, quantity: int = 1) -
     )
 
 
+# Sent as the key when a reranker config names its own ``api_base`` but no
+# ``api_key`` (vLLM's convention for an endpoint that takes none).
+_NO_PLATFORM_KEY = "EMPTY"
+
+
+def _litellm_reranker_credentials(reranker_config: dict) -> dict[str, str | None]:
+    """``api_key`` / ``api_base`` for a LiteLLMReranker built from a reranker config.
+
+    The config is tenant-written (a knowledge base's ``retrieval_config`` or a
+    search request). Given no ``api_key``, litellm falls back to the platform's
+    provider key from the environment (``COHERE_API_KEY``, ``VOYAGE_API_KEY``,
+    ...) -- and would send it to whatever ``api_base`` the tenant chose. So a
+    custom ``api_base`` without a key gets a placeholder key, never the env one;
+    a keyless self-hosted endpoint still works, and the platform key only ever
+    goes to the provider's own endpoint.
+    """
+    api_key = reranker_config.get("api_key") or None
+    api_base = reranker_config.get("api_base") or None
+    if api_base and not api_key:
+        api_key = _NO_PLATFORM_KEY
+    return {"api_key": api_key, "api_base": api_base}
+
+
 def _build_reranker_document(item: RetrievedItem) -> str:
     """Build document text for the reranker, prepending metadata if available."""
     parts: list[str] = []
@@ -338,8 +361,7 @@ def _apply_reranking(
 
             reranker = LiteLLMReranker(
                 model=model,
-                api_key=reranker_config.get("api_key"),
-                api_base=reranker_config.get("api_base"),
+                **_litellm_reranker_credentials(reranker_config),
             )
 
         documents = [_build_reranker_document(item) for item in results]

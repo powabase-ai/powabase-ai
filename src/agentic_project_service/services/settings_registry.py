@@ -377,16 +377,9 @@ def _build_registry() -> dict[str, SettingDef]:
         # EXA_API_KEY and FIRECRAWL_API_KEY are operator-provided platform
         # secrets injected via the environment. They are NOT tenant-managed —
         # web_search_handler / web_scrape_handler read them directly from
-        # os.environ.
-        SettingDef(
-            key="FIRECRAWL_API_BASE",
-            category=cat,
-            label="Firecrawl API Base URL",
-            type="str",
-            default="https://api.firecrawl.dev/v1",
-            advanced=True,
-            description="Base URL for Firecrawl API. Change for self-hosted instances.",
-        ),
+        # os.environ. So is the Firecrawl endpoint (FIRECRAWL_API_BASE, see
+        # services/external_api.firecrawl_api_base): the platform key is sent
+        # to it, so a tenant who could set it could collect the key.
         SettingDef(
             key="FIRECRAWL_RATE_LIMIT_PER_MINUTE",
             category=cat,

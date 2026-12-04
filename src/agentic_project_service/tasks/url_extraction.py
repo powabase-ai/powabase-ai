@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from ..db import AI_SCHEMA, db
 from ..services import billing_port as billing
-from ..services.external_api import PERMANENT_STATUSES, parse_retry_after
+from ..services.external_api import PERMANENT_STATUSES, firecrawl_api_base, parse_retry_after
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import get_setting
 from ..services.storage import (
@@ -183,7 +183,7 @@ def extract_url_source(
             )
 
         # 1. Scrape via Firecrawl
-        firecrawl_base = get_setting("FIRECRAWL_API_BASE").rstrip("/")
+        firecrawl_base = firecrawl_api_base()
 
         rate_limit = get_setting("FIRECRAWL_RATE_LIMIT_PER_MINUTE")
         wait = external_limiter.try_acquire("firecrawl", rate_limit)
