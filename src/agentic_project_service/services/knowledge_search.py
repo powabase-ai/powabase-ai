@@ -273,22 +273,67 @@ def _post_retrieval_charge(action: str, request_id: str, *, quantity: int = 1) -
 # ``api_key`` (vLLM's convention for an endpoint that takes none).
 _NO_PLATFORM_KEY = "EMPTY"
 
+# litellm rerank providers that authenticate with the ``api_key`` argument, so
+# the placeholder above replaces any env key. Others ignore ``api_key`` and fall
+# back to ambient credentials -- ``watsonx`` reads WATSONX_* env vars, ``bedrock``
+# signs with the pod's AWS credentials -- and would send those to a custom
+# ``api_base``. Matched on the provider litellm resolves, not the model prefix:
+# an unprefixed ``amazon.rerank-v1:0`` resolves to bedrock.
+_CUSTOM_API_BASE_PROVIDERS = frozenset(
+    {
+        "azure_ai",
+        "cohere",
+        "dashscope",
+        "deepinfra",
+        "fireworks_ai",
+        "hosted_vllm",
+        "huggingface",
+        "infinity",
+        "jina_ai",
+        "litellm_proxy",
+        "nvidia_nim",
+        "together_ai",
+        "voyage",
+    }
+)
 
-def _litellm_reranker_credentials(reranker_config: dict) -> dict[str, str | None]:
+
+def _rerank_provider(model: str, api_base: str) -> str | None:
+    """The provider ``litellm.rerank`` will resolve ``model`` to, or None."""
+    import litellm
+
+    try:
+        return str(litellm.get_llm_provider(model=model, api_base=api_base)[1])
+    except Exception:
+        return None
+
+
+def _litellm_reranker_credentials(model: str, reranker_config: dict) -> dict[str, str | None]:
     """``api_key`` / ``api_base`` for a LiteLLMReranker built from a reranker config.
 
     The config is tenant-written (a knowledge base's ``retrieval_config`` or a
     search request). Given no ``api_key``, litellm falls back to the platform's
     provider key from the environment (``COHERE_API_KEY``, ``VOYAGE_API_KEY``,
     ...) -- and would send it to whatever ``api_base`` the tenant chose. So a
-    custom ``api_base`` without a key gets a placeholder key, never the env one;
-    a keyless self-hosted endpoint still works, and the platform key only ever
-    goes to the provider's own endpoint.
+    custom ``api_base`` without a key gets a placeholder key, never the env one,
+    and a custom ``api_base`` is refused for a provider that ignores ``api_key``.
+    A keyless self-hosted endpoint still works.
+
+    Raises:
+        ValueError: a custom ``api_base`` with a provider not known to take its
+            key from ``api_key``. ``_apply_reranking`` then skips reranking.
     """
     api_key = reranker_config.get("api_key") or None
     api_base = reranker_config.get("api_base") or None
-    if api_base and not api_key:
-        api_key = _NO_PLATFORM_KEY
+    if api_base:
+        provider = _rerank_provider(model, api_base)
+        if provider not in _CUSTOM_API_BASE_PROVIDERS:
+            raise ValueError(
+                f"reranker api_base is not supported for provider {provider!r}; "
+                f"use one of {sorted(_CUSTOM_API_BASE_PROVIDERS)}"
+            )
+        if not api_key:
+            api_key = _NO_PLATFORM_KEY
     return {"api_key": api_key, "api_base": api_base}
 
 
@@ -361,7 +406,7 @@ def _apply_reranking(
 
             reranker = LiteLLMReranker(
                 model=model,
-                **_litellm_reranker_credentials(reranker_config),
+                **_litellm_reranker_credentials(model, reranker_config),
             )
 
         documents = [_build_reranker_document(item) for item in results]
