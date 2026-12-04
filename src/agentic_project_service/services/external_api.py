@@ -1,8 +1,23 @@
 """Helpers for calling rate-limited external APIs (Firecrawl, Exa)."""
 
 import math
+import os
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+
+FIRECRAWL_DEFAULT_API_BASE = "https://api.firecrawl.dev/v1"
+
+
+def firecrawl_api_base() -> str:
+    """The Firecrawl endpoint, from the operator's ``FIRECRAWL_API_BASE`` env var.
+
+    Never a project setting: every Firecrawl call sends the platform's
+    ``FIRECRAWL_API_KEY`` to this address as a Bearer token, so whoever picks the
+    address picks where the key goes. Tenants can write ``ai.project_settings``
+    directly, so the address has to come from the same place as the key.
+    """
+    return (os.environ.get("FIRECRAWL_API_BASE") or FIRECRAWL_DEFAULT_API_BASE).rstrip("/")
+
 
 # 4xx statuses that will not succeed on retry. 408/429 are deliberately
 # absent (retryable); 5xx are transient by definition.

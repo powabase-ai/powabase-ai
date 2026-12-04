@@ -103,14 +103,12 @@ class TestWebScrapeHandlerReadsFirecrawlKeyFromEnv:
 
     def test_env_key_flows_into_firecrawl_request_header(self, monkeypatch):
         monkeypatch.setenv("FIRECRAWL_API_KEY", "platform-firecrawl-key-abc")
-        # FIRECRAWL_API_BASE remains a non-secret setting; mock its read.
         with (
             patch("agentic_project_service.tools.builtin.get_setting") as mock_get_setting,
             patch("agentic_project_service.tools.builtin.http_requests.post") as mock_post,
         ):
             mock_get_setting.side_effect = lambda k: {
                 "WEB_SCRAPE_MAX_CHARS": 200000,
-                "FIRECRAWL_API_BASE": "https://api.firecrawl.dev/v1",
             }.get(k)
             mock_resp = MagicMock()
             mock_resp.json.return_value = {"data": {"markdown": ""}}

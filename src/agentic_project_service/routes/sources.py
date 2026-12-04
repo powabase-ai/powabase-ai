@@ -23,6 +23,7 @@ from ..celery import celery_app
 from ..db import db, AI_SCHEMA
 from ..services.ai_provider_keys_resolver import get_all_user_provider_keys
 from ..services import billing_port as billing
+from ..services.external_api import firecrawl_api_base
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import EXTRACTION_METHOD_CHOICES, get_setting
 from ..services.storage import (
@@ -541,7 +542,7 @@ def _discover_urls_crawl(url: str, max_pages: int) -> list[str]:
     extraction — graceful, but a sign the pre-check upstream needs review.
     """
     firecrawl_key = os.environ.get("FIRECRAWL_API_KEY", "")
-    firecrawl_base = get_setting("FIRECRAWL_API_BASE").rstrip("/")
+    firecrawl_base = firecrawl_api_base()
 
     rate_limit = get_setting("FIRECRAWL_RATE_LIMIT_PER_MINUTE")
     if external_limiter.acquire_blocking("firecrawl", rate_limit, timeout_s=5.0):

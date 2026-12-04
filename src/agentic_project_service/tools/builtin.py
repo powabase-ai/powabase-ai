@@ -18,7 +18,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ..services import agent_sql
 from ..services.agent_sql import AgentSqlRejected
-from ..services.external_api import parse_retry_after
+from ..services.external_api import firecrawl_api_base, parse_retry_after
 from ..services.llm_call import with_llm_key
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import get_setting
@@ -1157,7 +1157,7 @@ def web_scrape_handler(arguments, context):
         )
 
     max_chars = get_setting("WEB_SCRAPE_MAX_CHARS") or 200000
-    firecrawl_base = get_setting("FIRECRAWL_API_BASE").rstrip("/")
+    firecrawl_base = firecrawl_api_base()
 
     # Build Firecrawl request payload
     payload = {"url": url, "formats": formats, "onlyMainContent": only_main_content}
