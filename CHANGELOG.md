@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.1](https://github.com/powabase-ai/powabase-ai/compare/v0.16.0...v0.16.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **indexing:** retry a lock conflict lost before the claim instead of stranding the row ([#128](https://github.com/powabase-ai/powabase-ai/issues/128)) ([bb7ef6f](https://github.com/powabase-ai/powabase-ai/commit/bb7ef6f8b66abaffd6de3d4e9389886d3e94be0c))
+* platform keys only go to operator-configured endpoints ([#132](https://github.com/powabase-ai/powabase-ai/issues/132)) ([3218955](https://github.com/powabase-ai/powabase-ai/commit/32189553290705fa4dbef9b53c2a563d55c1aa2b))
+
 ## [0.16.0](https://github.com/powabase-ai/powabase-ai/compare/v0.15.0...v0.16.0) (2026-11-27)
 
 
