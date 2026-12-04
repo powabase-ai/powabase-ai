@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/powabase-ai/powabase-ai/compare/v0.16.1...v0.17.0) (2026-12-04)
+
+
+### Features
+
+* add Berget AI provider keys and model support ([#131](https://github.com/powabase-ai/powabase-ai/issues/131)) ([ae8423b](https://github.com/powabase-ai/powabase-ai/commit/ae8423bce607f1cca9735fb0f1eb29dee07dedad))
+
 ## [0.16.1](https://github.com/powabase-ai/powabase-ai/compare/v0.16.0...v0.16.1) (2026-12-04)
 
 
