@@ -88,6 +88,12 @@ _LLM_MODEL_CHOICES = [
     *BERGET_MODEL_IDS,
 ]
 
+# The workflow-copilot setting deliberately does NOT offer the Berget models
+# (yet): whether the copilot may run on them is an open product decision, and
+# the boot cost guard in main.py only checks COPILOT_MODEL_OPTIONS. Pinned by
+# tests/unit/test_berget_provider.py; drop the filter once it is decided.
+_COPILOT_MODEL_CHOICES = [m for m in _LLM_MODEL_CHOICES if m not in BERGET_MODEL_IDS]
+
 _EMBEDDING_MODEL_CHOICES = [
     # OpenAI
     "text-embedding-3-small",
@@ -156,7 +162,7 @@ def _build_registry() -> dict[str, SettingDef]:
             label="Copilot Model",
             type="str",
             default="claude-opus-4-6",
-            choices=_LLM_MODEL_CHOICES,
+            choices=_COPILOT_MODEL_CHOICES,
             subcategory="llm_model",
             description="LLM model used by the workflow copilot agent.",
         ),

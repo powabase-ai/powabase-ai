@@ -25,21 +25,32 @@ HARD_FAIL_STATUSES = {401, 403}
 # a 1-token chat completion on the cheapest model (~14 tokens, well under a
 # thousandth of a euro cent, billed to the key being validated).
 #
-# Measured against api.berget.ai on 2026-12-03:
-#   good key                    → 200
-#   malformed key               → 401 invalid_api_key ("Invalid API key format")
-#   well-formed, unknown key    → 402 WALLET_NOT_SETUP ("No subscription found
-#                                 for this API key")
-# 402 is therefore a rejection of the key for Berget (no account will ever pay
-# for it), not a transient failure; see _PROVIDER_EXTRA_REJECT_STATUSES.
+# Berget authenticates the key BEFORE it looks at the model or the body
+# (measured against api.berget.ai on 2026-12-03/04), so every status from the
+# probe says something definite about the key:
+#   200                          → valid
+#   401 invalid_api_key / 403    → rejected ("Invalid API key format")
+#   402 WALLET_NOT_SETUP         → rejected: Berget's answer for a well-formed
+#                                  key it has no account for ("No subscription
+#                                  found for this API key")
+#   any other 402                → valid: the key authenticated, the account
+#                                  just can't pay right now (e.g. out of funds);
+#                                  logged as a warning
+#   400 / 404                    → valid: the key authenticated and the probe
+#                                  itself is broken (probe model renamed or
+#                                  removed → 404 model_not_found, body rejected
+#                                  → 400); logged at ERROR so it gets fixed
+#   429 / 5xx / network/timeout  → soft fail, like every other provider (row
+#                                  stored with is_valid=False)
+# The control plane's Berget validator (agentic-monorepo) applies the same
+# rules, base URL and timeout, so a key the CP accepts is accepted here too.
 BERGET_DEFAULT_API_BASE = "https://api.berget.ai/v1"
 BERGET_PROBE_MODEL = "zai-org/GLM-5.3-Flash"
-
-# Per-provider statuses that, on top of HARD_FAIL_STATUSES, mean "this key
-# cannot be used" and must block the save rather than store a dead row.
-_PROVIDER_EXTRA_REJECT_STATUSES: dict[str, frozenset[int]] = {
-    "berget": frozenset({402}),
-}
+BERGET_PROBE_TIMEOUT_SECONDS = 20
+# Berget's error.code on a 402 for a key it has no account for.
+BERGET_UNKNOWN_KEY_CODE = "WALLET_NOT_SETUP"
+# Probe statuses that can only come after the key authenticated.
+_BERGET_PROBE_BROKEN_STATUSES = frozenset({400, 404})
 
 
 @dataclass
@@ -48,7 +59,8 @@ class ValidationResult:
     provider_status: int | None
     error: str | None
     # Set when the provider rejected the key with a status outside
-    # HARD_FAIL_STATUSES that still means the key is unusable (Berget's 402).
+    # HARD_FAIL_STATUSES that still means the key is unusable (Berget's
+    # 402 WALLET_NOT_SETUP).
     key_rejected: bool = False
 
 
@@ -83,44 +95,67 @@ def validate_provider_key(provider: str, api_key: str) -> ValidationResult:
     )
 
 
-def _validate_berget(api_key: str) -> ValidationResult:
-    """1-token chat completion against Berget (see the module-level note)."""
+def _berget_api_base() -> str:
     # Same base override the LLM calls honour (agentic registers the berget
     # provider with api_base_env=BERGET_API_BASE), so a key is validated
-    # against the endpoint it will actually be used with.
-    base = (os.environ.get("BERGET_API_BASE") or BERGET_DEFAULT_API_BASE).rstrip("/")
+    # against the endpoint it will actually be used with. Empty → default.
+    return (os.environ.get("BERGET_API_BASE", "").strip() or BERGET_DEFAULT_API_BASE).rstrip("/")
+
+
+def _validate_berget(api_key: str) -> ValidationResult:
+    """1-token chat completion against Berget (see the module-level note)."""
     try:
         resp = requests.post(
-            f"{base}/chat/completions",
+            f"{_berget_api_base()}/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
             json={
                 "model": BERGET_PROBE_MODEL,
                 "messages": [{"role": "user", "content": "ping"}],
                 "max_tokens": 1,
             },
-            timeout=20,
+            timeout=BERGET_PROBE_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:
         logger.warning("Provider validation network error (berget): %s", exc)
         return ValidationResult(ok=False, provider_status=None, error=str(exc))
 
-    if resp.status_code == 200:
+    status = resp.status_code
+    if status == 200:
         return ValidationResult(ok=True, provider_status=200, error=None)
 
-    error = f"Provider returned {resp.status_code}"
-    detail = _upstream_error_message(resp)
-    if detail:
-        error = f"{error}: {detail}"
-    return ValidationResult(
-        ok=False,
-        provider_status=resp.status_code,
-        error=error,
-        key_rejected=resp.status_code in _PROVIDER_EXTRA_REJECT_STATUSES["berget"],
-    )
+    code, message = _upstream_error(resp)
+    error = f"Provider returned {status}"
+    if message:
+        error = f"{error}: {message}"
+
+    if status == 402:
+        if code == BERGET_UNKNOWN_KEY_CODE:
+            return ValidationResult(ok=False, provider_status=402, error=error, key_rejected=True)
+        logger.warning(
+            "Berget key authenticated but the account cannot pay (402 %s); storing it as valid: %s",
+            code,
+            message,
+        )
+        return ValidationResult(ok=True, provider_status=402, error=None)
+
+    if status in _BERGET_PROBE_BROKEN_STATUSES:
+        logger.error(
+            "Berget validation probe is broken (HTTP %s %s on model %s): the key "
+            "authenticated, so it is stored as valid; fix BERGET_PROBE_MODEL: %s",
+            status,
+            code,
+            BERGET_PROBE_MODEL,
+            message,
+        )
+        return ValidationResult(ok=True, provider_status=status, error=None)
+
+    # 401/403 → hard fail via HARD_FAIL_STATUSES; 429/5xx/anything else → soft.
+    return ValidationResult(ok=False, provider_status=status, error=error)
 
 
-def _upstream_error_message(resp: requests.Response) -> str | None:
-    """Return the OpenAI-style ``error.message`` of a failed response, if any.
+def _upstream_error(resp: requests.Response) -> tuple[str | None, str | None]:
+    """Return the OpenAI-style ``(error.code, error.message)`` of a failed
+    response; either is None when absent.
 
     Berget's messages ("Invalid API key format", "No subscription found for
     this API key") tell the user what to fix and never echo the key.
@@ -128,14 +163,15 @@ def _upstream_error_message(resp: requests.Response) -> str | None:
     try:
         body: Any = resp.json()
     except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    err = body.get("error")
-    msg = err.get("message") if isinstance(err, dict) else None
-    if not isinstance(msg, str) or not msg.strip():
-        return None
-    return msg.strip()[:200]
+        return None, None
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        return None, None
+    code = err.get("code")
+    msg = err.get("message")
+    code = code if isinstance(code, str) and code else None
+    msg = msg.strip()[:200] if isinstance(msg, str) and msg.strip() else None
+    return code, msg
 
 
 def _endpoint_for(provider: str, api_key: str) -> tuple[str | None, dict[str, str]]:

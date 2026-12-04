@@ -10,6 +10,8 @@ tests run against litellm's real resolution, cost and capability lookups.
 from __future__ import annotations
 
 import json
+import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import litellm
@@ -19,9 +21,10 @@ import responses
 from flask import Flask
 
 from agentic_project_service.routes import ai_provider_keys as akeys_route
-from agentic_project_service.services import llm_availability
+from agentic_project_service.services import ai_provider_keys_resolver, llm_availability
 from agentic_project_service.services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    get_all_user_provider_keys,
     project_has_byok_for_model,
     resolve_api_key_for_model,
     resolve_api_key_or_raise_for_drop_using,
@@ -29,11 +32,14 @@ from agentic_project_service.services.ai_provider_keys_resolver import (
 from agentic_project_service.services.provider_validator import (
     BERGET_DEFAULT_API_BASE,
     BERGET_PROBE_MODEL,
+    BERGET_PROBE_TIMEOUT_SECONDS,
+    ValidationResult,
     is_hard_fail,
     validate_provider_key,
 )
 from agentic_project_service.services.settings_registry import (
     _LLM_MODEL_CHOICES,
+    SETTINGS_REGISTRY,
     validate_setting,
 )
 
@@ -211,20 +217,94 @@ def test_validate_unknown_key_402_is_hard_fail(no_berget_env):
     assert "No subscription found" in result.error
 
 
+def _berget_error(code, message, type_="invalid_request_error"):
+    return {"error": {"code": code, "message": message, "type": type_, "param": None}}
+
+
 @responses.activate
-def test_validate_upstream_5xx_is_soft_fail(no_berget_env):
-    responses.post(CHAT_URL, body="bad gateway", status=502)
+def test_validate_403_is_hard_fail(no_berget_env):
+    responses.post(CHAT_URL, json=_berget_error("forbidden", "Forbidden"), status=403)
 
     result = validate_provider_key("berget", "some-key")
 
     assert result.ok is False
-    assert result.provider_status == 502
+    assert is_hard_fail(result)
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "body",
+    [
+        _berget_error("insufficient_funds", "Your wallet is empty.", "insufficient_quota"),
+        _berget_error(None, "Payment required.", "insufficient_quota"),
+        "payment required",  # not JSON
+    ],
+    ids=["other-code", "no-code", "no-json"],
+)
+def test_validate_other_402_is_valid_with_warning(no_berget_env, caplog, body):
+    """Berget checks the key first: any 402 but WALLET_NOT_SETUP means the key
+    authenticated and the account can't pay right now. The key is stored as
+    valid (so BYOK keeps winning once it is topped up), with a warning."""
+    if isinstance(body, dict):
+        responses.post(CHAT_URL, json=body, status=402)
+    else:
+        responses.post(CHAT_URL, body=body, status=402)
+
+    with caplog.at_level(logging.WARNING, logger="agentic_project_service"):
+        result = validate_provider_key("berget", "real-but-broke")
+
+    assert result.ok is True
+    assert result.provider_status == 402
+    assert not is_hard_fail(result)
+    assert any(r.levelno == logging.WARNING and "402" in r.getMessage() for r in caplog.records)
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, _berget_error("model_not_found", f"Model '{BERGET_PROBE_MODEL}' not found")),
+        (400, _berget_error("VALIDATION_ERROR", "body/messages Required")),
+    ],
+    ids=["404-model-gone", "400-body-rejected"],
+)
+def test_validate_probe_400_404_is_valid_and_logged_as_error(no_berget_env, caplog, status, body):
+    """A 400/404 can only come after the key authenticated: the probe model
+    was renamed/removed or the body is broken. The key is valid; the probe is
+    what needs fixing, so it is logged at ERROR, not turned into a soft fail."""
+    responses.post(CHAT_URL, json=body, status=status)
+
+    with caplog.at_level(logging.ERROR, logger="agentic_project_service"):
+        result = validate_provider_key("berget", "good-key")
+
+    assert result.ok is True
+    assert result.provider_status == status
+    assert not is_hard_fail(result)
+    assert any(
+        r.levelno == logging.ERROR and "probe is broken" in r.getMessage() for r in caplog.records
+    )
+
+
+@responses.activate
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_validate_rate_limit_and_5xx_are_soft_fail(no_berget_env, status):
+    responses.post(CHAT_URL, body="upstream trouble", status=status)
+
+    result = validate_provider_key("berget", "some-key")
+
+    assert result.ok is False
+    assert result.provider_status == status
     assert not is_hard_fail(result)
 
 
 @responses.activate
-def test_validate_network_error_is_soft_fail(no_berget_env):
-    responses.post(CHAT_URL, body=requests.ConnectionError("unreachable"))
+@pytest.mark.parametrize(
+    "exc",
+    [requests.ConnectionError("unreachable"), requests.Timeout("read timed out")],
+    ids=["network", "timeout"],
+)
+def test_validate_network_error_and_timeout_are_soft_fail(no_berget_env, exc):
+    responses.post(CHAT_URL, body=exc)
 
     result = validate_provider_key("berget", "some-key")
 
@@ -233,12 +313,85 @@ def test_validate_network_error_is_soft_fail(no_berget_env):
     assert not is_hard_fail(result)
 
 
+def test_validate_uses_a_20s_timeout(no_berget_env):
+    """Same budget as the control plane's Berget validator."""
+    assert BERGET_PROBE_TIMEOUT_SECONDS == 20
+    with patch("agentic_project_service.services.provider_validator.requests.post") as post:
+        post.return_value.status_code = 200
+        validate_provider_key("berget", "good-key")
+    assert post.call_args.kwargs["timeout"] == 20
+
+
 @responses.activate
 def test_validate_honours_berget_api_base(monkeypatch):
     monkeypatch.setenv("BERGET_API_BASE", "https://berget-proxy.example/v1/")
     responses.post("https://berget-proxy.example/v1/chat/completions", json={}, status=200)
 
     assert validate_provider_key("berget", "good-key").ok is True
+
+
+@responses.activate
+@pytest.mark.parametrize("value", ["", "   "])
+def test_validate_empty_berget_api_base_falls_back_to_default(monkeypatch, value):
+    monkeypatch.setenv("BERGET_API_BASE", value)
+    responses.post(CHAT_URL, json={}, status=200)
+
+    assert validate_provider_key("berget", "good-key").ok is True
+    (call,) = responses.calls
+    assert call.request.url == CHAT_URL
+
+
+def test_soft_failed_byok_row_is_ignored_and_env_key_runs_the_model(monkeypatch):
+    """Pins today's resolver behaviour: a soft fail (429/5xx/timeout) stores the
+    BYOK row with is_valid=False, and the resolver reads only valid rows, so a
+    pod that also has BERGET_API_KEY runs the project on the platform key until
+    the user re-saves the BYOK key. (A 400/404/other-402 no longer lands here:
+    those now count as valid.)"""
+    rows = [
+        SimpleNamespace(provider="berget", api_key_encrypted="byok-berget-key", is_valid=False),
+        SimpleNamespace(provider="openai", api_key_encrypted="sk-openai", is_valid=True),
+    ]
+
+    def filter_by(**criteria):
+        hits = [r for r in rows if all(getattr(r, k) == v for k, v in criteria.items())]
+        return SimpleNamespace(all=lambda: hits)
+
+    monkeypatch.setenv("BERGET_API_KEY", "env-berget-key")
+    with (
+        patch.object(ai_provider_keys_resolver, "AIProviderKey") as model,
+        patch.object(ai_provider_keys_resolver, "decrypt_api_key", side_effect=lambda c: c),
+    ):
+        model.query.filter_by.side_effect = filter_by
+        keys = get_all_user_provider_keys()
+
+    assert keys == {"openai": "sk-openai"}
+    assert resolve_api_key_for_model(FLASH, keys) == "env-berget-key"
+
+
+@pytest.mark.parametrize(
+    ("result", "is_valid"),
+    [
+        (ValidationResult(ok=False, provider_status=429, error="Provider returned 429"), False),
+        (ValidationResult(ok=True, provider_status=404, error=None), True),
+        (ValidationResult(ok=True, provider_status=402, error=None), True),
+    ],
+    ids=["429-soft-fail", "404-probe-broken", "402-not-wallet"],
+)
+def test_upsert_stores_berget_row_validity_from_the_probe(result, is_valid):
+    """The save path stores what the validator decided: only a soft fail
+    leaves an is_valid=False row behind."""
+    with (
+        patch.object(akeys_route, "validate_provider_key", return_value=result),
+        patch.object(akeys_route, "encrypt_api_key", return_value="enc"),
+        patch.object(akeys_route, "db") as db,
+        patch.object(akeys_route, "AIProviderKey") as model,
+    ):
+        db.session.query.return_value.filter_by.return_value.first.return_value = None
+        _, created = akeys_route._upsert_key("berget", "berget-key")
+
+    assert created is True
+    assert model.call_args.kwargs["is_valid"] is is_valid
+    assert (model.call_args.kwargs["last_validated_at"] is not None) is is_valid
 
 
 def test_402_is_not_a_hard_fail_for_other_providers():
@@ -281,6 +434,28 @@ def test_berget_models_pass_model_setting_validation(key, model):
     assert ok, msg
 
 
+@pytest.mark.parametrize("model", BERGET_MODELS)
+def test_berget_models_are_kept_out_of_the_copilot_setting(model):
+    """On purpose, pending a product decision: the workflow copilot does not
+    offer Berget (nor do COPILOT_MODEL_OPTIONS, which the boot cost guard
+    checks). Every other shared-picker model stays available to it."""
+    ok, _ = validate_setting("copilot_model", model)
+    assert not ok
+    assert model not in SETTINGS_REGISTRY["copilot_model"].choices
+
+
+def test_copilot_setting_keeps_every_non_berget_model():
+    assert SETTINGS_REGISTRY["copilot_model"].choices == [
+        m for m in _LLM_MODEL_CHOICES if not m.startswith("berget/")
+    ]
+
+
+def test_copilot_options_do_not_list_berget():
+    from agentic_project_service.services.copilot_config import COPILOT_MODEL_OPTIONS
+
+    assert not [m for _label, m in COPILOT_MODEL_OPTIONS if m.startswith("berget/")]
+
+
 def test_completion_cost_uses_berget_prices():
     """USD per token, converted from EUR at 1.17 (GLM 0.25/0.50, Kimi 3.00/10.00)."""
     flash_in, flash_out = litellm.cost_per_token(
@@ -315,14 +490,18 @@ def test_berget_capabilities(model):
     assert litellm.supports_reasoning(model=model)
 
 
-@pytest.mark.parametrize("model", BERGET_MODELS)
-def test_context_window_resolves_to_320k(model):
+@pytest.mark.parametrize(
+    ("model", "window"),
+    [(FLASH, 1_048_576), (KIMI, 320_000)],
+)
+def test_context_window_resolves_from_litellm(model, window):
     """agentic's compaction budget for the Berget ids comes from litellm's
-    registry (OpenRouter's catalogue does not list them)."""
+    registry (OpenRouter's catalogue does not list them). GLM: 1048576, per
+    Berget's overflow error; Kimi: 320000, a margin under Berget's 327680."""
     from agentic.agent import model_registry
 
     with patch.object(model_registry, "_openrouter_registry", return_value={}):
-        assert model_registry.resolve_context_window(model) == 320_000
+        assert model_registry.resolve_context_window(model) == window
 
 
 def test_picker_takes_the_ids_agentic_exports():
@@ -401,7 +580,12 @@ def test_no_direct_litellm_call_passes_reasoning_effort_itself():
     """Every litellm.(a)completion call in the service must take reasoning
     params from agentic's reasoning_call_kwargs (``**kwargs``), never as a
     literal ``reasoning_effort=`` keyword: a literal one is silently dropped
-    for Berget, which needs ``allowed_openai_params`` alongside it."""
+    for Berget, which needs ``allowed_openai_params`` alongside it.
+
+    Literal ``reasoning_effort=`` keyword only: this does NOT catch
+    ``**{"reasoning_effort": ...}``, a hand-built ``completion(**kw)``, an
+    aliased import (``acompletion as ac``), ``functools.partial`` or
+    ``extra_body``. None of those exist in the service today."""
     import ast
     from pathlib import Path
 
@@ -421,3 +605,16 @@ def test_no_direct_litellm_call_passes_reasoning_effort_itself():
             if any(kw.arg == "reasoning_effort" for kw in node.keywords):
                 offenders.append(f"{path.relative_to(root)}:{node.lineno}")
     assert not offenders, f"pass reasoning via reasoning_call_kwargs instead: {offenders}"
+
+
+@pytest.mark.parametrize("model", BERGET_MODELS)
+def test_berget_declares_every_reasoning_effort_it_accepts(model):
+    """Berget accepts exactly these values (anything else → 400), so each is
+    sent as requested rather than rounded onto a narrower ladder."""
+    from agentic.llm.routing import reasoning_call_kwargs, supported_reasoning_efforts
+
+    levels = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    assert set(litellm.get_model_info(model)["reasoning_effort_levels"]) == levels
+    assert supported_reasoning_efforts(model) == levels
+    for effort in ("medium", "xhigh", "max"):
+        assert reasoning_call_kwargs(effort, model)["reasoning_effort"] == effort
