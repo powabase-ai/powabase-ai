@@ -22,6 +22,12 @@ _PROVIDER_ENV = {
     # stored by the FE) and env fallback resolve correctly.
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    # Berget AI (EU-hosted, OpenAI-compatible). litellm has no built-in
+    # provider for it; powabase-agentic registers ``berget`` as an
+    # openai_like provider (base https://api.berget.ai/v1, overridable via
+    # BERGET_API_BASE), so get_llm_provider("berget/<org>/<model>") returns
+    # "berget" — the same name the BYOK row is stored under, so no alias.
+    "berget": "BERGET_API_KEY",
 }
 
 # Some providers' BYOK row uses a different name than litellm's provider

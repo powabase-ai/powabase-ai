@@ -58,6 +58,15 @@ from tests._db_safety import assert_safe_test_database  # noqa: E402
 
 assert_safe_test_database(os.environ["DATABASE_URL"])
 
+# The installed powabase-agentic may predate 0.8.0, the release that adds the
+# Berget provider; stand in for it until the lock moves past it (a no-op once
+# it has — see the module docstring). Before any service import, because
+# services bind agentic's names (BERGET_MODEL_IDS, reasoning_call_kwargs) at
+# import time.
+from tests.support.berget_registration import ensure_berget_registered  # noqa: E402
+
+ensure_berget_registered()
+
 import uuid  # noqa: E402
 
 import pytest  # noqa: E402

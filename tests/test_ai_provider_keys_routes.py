@@ -89,6 +89,36 @@ class TestPostKey:
         assert data["is_valid"] is False
         assert data["last_validated_at"] is None
 
+    def test_post_berget_key_is_stored(self, client, mock_auth, auth_headers, mocker):
+        mocker.patch(
+            "agentic_project_service.routes.ai_provider_keys.validate_provider_key",
+            return_value=_ok_result(),
+        )
+        resp = _post_key(client, auth_headers, "berget", "berget-valid")
+        assert resp.status_code == 201
+        data = resp.get_json()
+        assert data["provider"] == "berget"
+        assert data["is_valid"] is True
+
+    def test_post_berget_402_is_rejected_not_stored(self, client, mock_auth, auth_headers, mocker):
+        """Berget answers 402 for a well-formed key it has no account for: the
+        save must fail with Berget's message, not store a dead row."""
+        from agentic_project_service.services.provider_validator import ValidationResult
+
+        mocker.patch(
+            "agentic_project_service.routes.ai_provider_keys.validate_provider_key",
+            return_value=ValidationResult(
+                ok=False,
+                provider_status=402,
+                error="Provider returned 402: No subscription found for this API key.",
+                key_rejected=True,
+            ),
+        )
+        resp = _post_key(client, auth_headers, "berget", "berget-unknown")
+        assert resp.status_code == 400
+        assert "No subscription found" in resp.get_json()["fields"]["berget"]
+        assert client.get(BASE, headers=auth_headers).get_json() == []
+
     def test_post_missing_fields_returns_400(self, client, mock_auth, auth_headers):
         resp = client.post(BASE, json={"provider": "openai"}, headers=auth_headers)
         assert resp.status_code == 400

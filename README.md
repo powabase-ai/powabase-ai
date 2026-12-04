@@ -45,6 +45,7 @@ pip install -e .
 export DATABASE_URL=postgresql://...
 export REDIS_URL=redis://localhost:6379/0
 export OPENAI_API_KEY=sk-...
+export BERGET_API_KEY=...   # optional: Berget AI, EU-hosted berget/... models (BERGET_API_BASE overrides the endpoint)
 export JWT_SECRET=your-jwt-secret
 export SERVICE_ROLE_KEY=your-service-role-key  # required: see Authentication
 

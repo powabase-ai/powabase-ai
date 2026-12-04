@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.llm.setup import BERGET_MODEL_IDS
 from flask import g, has_app_context
 from sqlalchemy import text
 
@@ -78,6 +79,13 @@ _LLM_MODEL_CHOICES = [
     "openrouter/moonshotai/kimi-k3",
     "openrouter/qwen/qwen3-235b-a22b-2507",
     "openrouter/mistralai/mistral-large-2512",
+    # Berget AI — EU-hosted open-weight models (provider key BERGET_API_KEY or
+    # a "berget" BYOK row): berget/zai-org/GLM-5.3-Flash and
+    # berget/moonshotai/Kimi-K3.1-Pro. litellm has no berget provider or cost
+    # entries of its own; powabase-agentic>=0.8.0 registers both and owns the
+    # id list, which is what lets these pass the resolve/cost/function-calling
+    # checks in tests/unit/test_llm_model_choices.py.
+    *BERGET_MODEL_IDS,
 ]
 
 _EMBEDDING_MODEL_CHOICES = [

@@ -36,7 +36,13 @@ from agentic_project_service.tasks import scheduler as scheduler_task
 @pytest.fixture
 def no_platform_keys(monkeypatch):
     """Strip all platform env keys so platform_supports returns False everywhere."""
-    for env in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"):
+    for env in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "BERGET_API_KEY",
+    ):
         monkeypatch.delenv(env, raising=False)
 
 
