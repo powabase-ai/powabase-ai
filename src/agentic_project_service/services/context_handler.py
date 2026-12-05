@@ -904,6 +904,7 @@ def execute_retrieval(
         image_delivery=image_delivery,
         group_by_document=True,
         labels=labels,
+        overflow_text_max_tokens=get_setting("KB_IMAGE_TEXT_FALLBACK_MAX_TOKENS"),
     )
 
     logger.info(

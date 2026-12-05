@@ -968,7 +968,27 @@ def _build_registry() -> dict[str, SettingDef]:
                 "graph_expansion caps. Costs recur — a result stays in the "
                 "run's history and is resent on every later step, until the "
                 "run crosses its context threshold: old tool results are the "
-                "first thing pruning replaces."
+                "first thing pruning replaces. In image mode, hits whose page "
+                "images do not fit fall back to text under Image Mode Text "
+                "Fallback Tokens, which is spent on top of this budget."
+            ),
+        ),
+        SettingDef(
+            key="KB_IMAGE_TEXT_FALLBACK_MAX_TOKENS",
+            category=cat,
+            label="Image Mode Text Fallback Tokens",
+            type="int",
+            default=16000,
+            min=0,
+            max=128000,
+            description=(
+                "Image-mode knowledge bases only. A search hit whose page "
+                "images do not fit Max Context Tokens is included as its "
+                "extracted text instead, against this separate budget, capped "
+                "at Max Context Tokens. It is spent on top of Max Context "
+                "Tokens, not inside it, so an image-mode result can use up to "
+                "twice that budget. 0 turns the fallback off: such hits are "
+                "then omitted, and the model is told how many."
             ),
         ),
         SettingDef(

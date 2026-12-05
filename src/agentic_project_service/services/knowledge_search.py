@@ -2439,8 +2439,11 @@ def search_multiple_knowledge_bases(
 TOKENS_PER_IMAGE = 1000  # Conservative estimate for image token budget
 
 # In image mode, a hit whose page images do not fit the context budget is
-# included as its extracted text instead, drawing on this second budget (capped
-# at the image budget itself) so the context stays bounded.
+# included as its extracted text instead, drawing on a second budget. That
+# budget is spent ON TOP OF the context budget, not inside it, and is capped at
+# the context budget, so image-mode context can reach about twice max_tokens.
+# Default when the caller passes none; operators set it through the
+# KB_IMAGE_TEXT_FALLBACK_MAX_TOKENS setting.
 OVERFLOW_TEXT_MAX_TOKENS = 16000
 
 _IMAGE_LEFT_OUT_NOTE = "(text only: page image left out to fit the context budget)"
@@ -2622,10 +2625,16 @@ def format_items_as_context(
     When all items use text mode, returns a plain string (backward-compatible).
     When any item uses image mode, returns a list of multimodal content blocks.
 
-    In image mode no hit is dropped silently: one that does not fit
-    ``max_tokens`` is included as its extracted text, under the same header,
-    against a separate text budget. Hits past that budget too are counted in
-    a closing line that tells the model they exist.
+    No hit is dropped silently. In image mode, one whose page images do not
+    fit ``max_tokens`` is included as its extracted text, under the same
+    header, against a separate text budget (``overflow_text_max_tokens``).
+    That budget is IN ADDITION to ``max_tokens``, so image-mode context can
+    use up to ``max_tokens + min(overflow_text_max_tokens, max_tokens)``,
+    about twice ``max_tokens`` at most; ``max_tokens`` itself keeps its
+    meaning as the budget for everything else. A hit with no extracted text
+    has nothing to fall back to and counts as omitted. Hits that are left out
+    (in either mode) are counted in a closing line telling the model they
+    exist and that it can refine the search.
 
     Args:
         items: List of retrieved items
@@ -2637,9 +2646,11 @@ def format_items_as_context(
         group_by_document: Group chunks under document headers (default True)
         labels: Bracket label per item, parallel to ``items`` (default: 1..N).
             Callers pass run-wide citation keys here.
-        overflow_text_max_tokens: Image mode only: budget for hits included as
-            text because they did not fit ``max_tokens``. Default:
-            ``min(OVERFLOW_TEXT_MAX_TOKENS, max_tokens)``.
+        overflow_text_max_tokens: Image mode only: extra budget, on top of
+            ``max_tokens``, for hits included as text because their images did
+            not fit. Capped at ``max_tokens``; 0 turns the fallback off.
+            Default ``OVERFLOW_TEXT_MAX_TOKENS``, i.e.
+            ``min(16000, max_tokens)``.
 
     Returns:
         Tuple of (formatted context (str or list[dict]), diagnostics dict)
@@ -2678,13 +2689,16 @@ def format_items_as_context(
         image_refs: list[dict] = []
 
         # Hits that do not fit `token_limit` go in as text, against this
-        # second budget, rather than being dropped.
-        if overflow_text_max_tokens is not None:
-            overflow_limit: int | None = overflow_text_max_tokens
-        elif token_limit:
-            overflow_limit = min(OVERFLOW_TEXT_MAX_TOKENS, token_limit)
-        else:
-            overflow_limit = None
+        # second budget (spent on top of `token_limit`), rather than being
+        # dropped.
+        overflow_limit: int | None = None
+        if token_limit:
+            requested = (
+                OVERFLOW_TEXT_MAX_TOKENS
+                if overflow_text_max_tokens is None
+                else max(overflow_text_max_tokens, 0)
+            )
+            overflow_limit = min(requested, token_limit)
         overflow_tokens = 0
         overflow_indices: set[int] = set()
 
@@ -2694,7 +2708,9 @@ def format_items_as_context(
         def _add_overflow_text(text: str) -> bool:
             nonlocal overflow_tokens
             tokens = len(text) // 4
-            if overflow_limit is not None and overflow_tokens + tokens > overflow_limit:
+            if overflow_limit is not None and (
+                overflow_limit <= 0 or overflow_tokens + tokens > overflow_limit
+            ):
                 return False
             content_blocks.append({"type": "text", "text": text})
             overflow_tokens += tokens
@@ -2757,6 +2773,9 @@ def format_items_as_context(
                                 label += f" [{chunk_ann}]"
                             item_tokens = len(label) // 4 + len(new_images) * TOKENS_PER_IMAGE
                             if not _fits(item_tokens):
+                                if not (item.text or "").strip():
+                                    # No extracted text to fall back to: omitted.
+                                    continue
                                 if _include_as_text(
                                     orig_idx, f"{label} {_IMAGE_LEFT_OUT_NOTE}\n  {item.text}"
                                 ):
@@ -2860,10 +2879,11 @@ def format_items_as_context(
                         estimated_tokens += item_tokens
                         included_indices.add(orig_idx)
 
-                if budget_exhausted and not any(idx in included_indices for idx, _ in group_items):
-                    # Nothing of this document made it in: drop its header,
-                    # which is the last block, so the context does not end
-                    # on a document with no content under it.
+                if not any(idx in included_indices for idx, _ in group_items):
+                    # Nothing of this document made it in (the budget ran out,
+                    # or its only hits had no text to fall back to): drop its
+                    # header, which is the last block, so no document is left
+                    # with no content under it.
                     content_blocks.pop()
                     if header_as_overflow:
                         overflow_tokens -= header_tokens
@@ -2901,6 +2921,9 @@ def format_items_as_context(
                             label += f" [{annotation}]"
                         item_tokens = len(label) // 4 + len(new_images) * TOKENS_PER_IMAGE
                         if not _fits(item_tokens):
+                            if not (item.text or "").strip():
+                                # No extracted text to fall back to: omitted.
+                                continue
                             if _include_as_text(i, f"{label} {_IMAGE_LEFT_OUT_NOTE}\n{item.text}"):
                                 continue
                             break
@@ -3148,6 +3171,9 @@ def format_items_as_context(
         "included_indices": sorted(included_indices),
         "format_mode": "grouped" if group_by_document else "flat",
     }
+    omitted = len(items) - len(included_indices)
+    if omitted:
+        context_parts.append(_omitted_hits_note(omitted))
     return "\n\n".join(context_parts), diagnostics
 
 
