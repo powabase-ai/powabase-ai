@@ -46,6 +46,7 @@ from ..services import billing_port as billing
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
+from ..services import stream_pump
 from ..services.run_context import (
     reset_run_id,
     set_run_id,
@@ -2449,7 +2450,7 @@ def run_agent_stream(agent_id: str):
                 # outer except handler can persist it on failure.
                 while True:
                     try:
-                        event = event_queue.get(timeout=30)
+                        event = event_queue.get(timeout=stream_pump.KEEPALIVE_INTERVAL_SECONDS)
                     except queue.Empty:
                         yield ": keepalive\n\n"
                         continue
@@ -2884,13 +2885,32 @@ def run_agent_stream(agent_id: str):
             output = None
 
             with billing.llm_call_scope():
+                # The generator is driven from a worker thread so this
+                # response can send a keepalive comment while the model
+                # produces nothing: a reasoning model yields its first chunk
+                # only after it has finished thinking, which can take
+                # minutes, and a silent connection is closed by any proxy
+                # whose idle timeout is shorter than that. The pump copies
+                # this thread's context, but that does not by itself carry
+                # it into the LLM call: Agent.stream runs the model on its
+                # own thread.
+                llm_pump = stream_pump.GeneratorPump(llm_gen)
+                llm_stream = llm_pump.items(idle_seconds=stream_pump.KEEPALIVE_INTERVAL_SECONDS)
                 try:
                     while True:
-                        chunk = next(llm_gen)
+                        chunk = next(llm_stream)
+                        # Record the chunk BEFORE any yield: a client that
+                        # disconnects while a delta is being sent raises
+                        # GeneratorExit at that yield, and the background
+                        # finisher only reads what is still in the pump.
+                        if chunk is not stream_pump.KEEPALIVE:
+                            content_chunks.append(chunk)
                         while naive_delta_buf:
                             evt = naive_delta_buf.popleft()
                             yield f"data: {json.dumps(evt)}\n\n"
-                        content_chunks.append(chunk)
+                        if chunk is stream_pump.KEEPALIVE:
+                            yield ": keepalive\n\n"
+                            continue
                         if not streaming_enabled:
                             yield f"data: {json.dumps({'event': 'chunk', 'content': chunk})}\n\n"
                 except StopIteration as e:
@@ -2913,6 +2933,9 @@ def run_agent_stream(agent_id: str):
                         "citation_map": citation_map if citation_map else None,
                     }
                     _carry_on = run_life.carry_on()
+                    # The rest of the stream, from the pump: the worker owns
+                    # llm_gen now, and a second reader would collide with it.
+                    _remaining = llm_pump.items()
                     t = threading.Thread(
                         target=lambda: _carried_on(
                             _carry_on,
@@ -2920,7 +2943,7 @@ def run_agent_stream(agent_id: str):
                             _finish_run_in_background,
                             app,
                             run_id,
-                            llm_gen,
+                            _remaining,
                             content_chunks,
                             message,
                             query_enrichment,
