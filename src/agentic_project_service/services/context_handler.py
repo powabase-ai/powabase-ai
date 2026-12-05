@@ -846,6 +846,12 @@ def execute_retrieval(
     for kb_id in kb_ids:
         ret_cfg = kb_retrieval_configs.get(kb_id, {})
         per_kb_context_mode[kb_id] = ret_cfg.get("context_mode", "text")
+    # A runtime entry's context_mode overrides the stored mode for this run.
+    # Only configs the runtime-KB tool build marked "runtime" are consulted, so
+    # attached and preload knowledge bases keep their stored mode.
+    for kb_config in knowledge_base_configs:
+        if kb_config.get("runtime") and kb_config.get("context_mode") in ("text", "image"):
+            per_kb_context_mode[kb_config["id"]] = kb_config["context_mode"]
 
     logger.info(
         "Context mode per KB: %s",

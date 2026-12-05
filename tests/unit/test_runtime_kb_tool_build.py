@@ -164,3 +164,33 @@ def test_load_all_tools_threads_runtime_configs(monkeypatch):
         "agent-1", None, runtime_kb_configs=[{"id": "kb-r"}], caller=None
     )
     assert seen["runtime"] == [{"id": "kb-r"}]
+
+
+def test_runtime_context_mode_reaches_the_tool_config_for_one_or_many_kbs(env):
+    env["assignments"] = [_fake_assignment("kb-a")]
+    env["kbs"] = [_fake_kb("kb-a", "Docs"), _fake_kb("kb-r", "Contracts")]
+    env["install"]()
+    entry = {"id": "kb-r", "context_mode": "text"}
+
+    multi = tool_registry.build_kb_tools_for_agent(
+        "agent-1", MagicMock(), runtime_kb_configs=[entry]
+    )["knowledge_search"]
+    by_id = {c["id"]: c for c in multi.knowledge_base_configs}
+    assert by_id["kb-r"]["context_mode"] == "text"
+    assert "context_mode" not in by_id["kb-a"]  # attached KBs are untouched
+
+    env["assignments"] = []
+    env["install"]()
+    single = tool_registry.build_kb_tools_for_agent(
+        "agent-1", MagicMock(), runtime_kb_configs=[entry]
+    )["knowledge_search"]
+    assert single.knowledge_base_configs[0]["context_mode"] == "text"
+
+
+def test_runtime_entry_without_context_mode_sets_none(env):
+    env["kbs"] = [_fake_kb("kb-r", "Contracts", retrieval_config={"context_mode": "image"})]
+    env["install"]()
+    tool = tool_registry.build_kb_tools_for_agent(
+        "agent-1", MagicMock(), runtime_kb_configs=[{"id": "kb-r"}]
+    )["knowledge_search"]
+    assert "context_mode" not in tool.knowledge_base_configs[0]
