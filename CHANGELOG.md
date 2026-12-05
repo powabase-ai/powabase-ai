@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.17.1](https://github.com/powabase-ai/powabase-ai/compare/v0.17.0...v0.17.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **deps:** bump powabase-agentic to 0.8.1 ([#137](https://github.com/powabase-ai/powabase-ai/issues/137)) ([0e246ed](https://github.com/powabase-ai/powabase-ai/commit/0e246ed85927cb0e00b0b34037d412c6a9613dcf))
+* include over-budget search hits as text instead of dropping them ([#135](https://github.com/powabase-ai/powabase-ai/issues/135)) ([ae3afb0](https://github.com/powabase-ai/powabase-ai/commit/ae3afb01cdb5178bbb800d1bf68435118d1ea306))
+* keep silent model streams alive with SSE keepalives ([#134](https://github.com/powabase-ai/powabase-ai/issues/134)) ([b6c4d60](https://github.com/powabase-ai/powabase-ai/commit/b6c4d601493dec961d0c75cbe14410e50d47b400))
+
+
+### Documentation
+
+* describe the Berget key check on its own terms ([#136](https://github.com/powabase-ai/powabase-ai/issues/136)) ([f875bd6](https://github.com/powabase-ai/powabase-ai/commit/f875bd671eae6396d5e21f688520d142be38b832))
+
 ## [0.17.0](https://github.com/powabase-ai/powabase-ai/compare/v0.16.1...v0.17.0) (2026-12-04)
 
 
