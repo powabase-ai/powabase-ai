@@ -380,7 +380,7 @@ def test_validate_network_error_and_timeout_are_soft_fail(no_berget_env, exc):
 
 
 def test_validate_uses_a_20s_timeout(no_berget_env):
-    """Same budget as the control plane's Berget validator."""
+    """The probe gives Berget 20 seconds to answer."""
     assert BERGET_PROBE_TIMEOUT_SECONDS == 20
     with patch("agentic_project_service.services.provider_validator.requests.post") as post:
         post.return_value.status_code = 200
