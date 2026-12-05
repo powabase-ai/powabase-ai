@@ -526,7 +526,7 @@ def build_kb_tools_for_agent(
             or get_setting("KB_DEFAULT_TOP_K"),
             "runtime": True,
         }
-        for key in ("similarity_threshold", "filter_metadata", "source_ids"):
+        for key in ("similarity_threshold", "filter_metadata", "source_ids", "context_mode"):
             if entry.get(key) is not None:
                 cfg[key] = entry[key]
         configs_by_id[str(kb.id)] = cfg  # runtime overrides attached
