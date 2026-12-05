@@ -391,6 +391,32 @@ class TestKeepalivePreserved:
         # The body should contain at least one ``: keepalive`` comment frame.
         assert _has_keepalive_comment(resp.get_data())
 
+    def test_the_tools_branch_uses_the_shared_keepalive_interval(
+        self, client, app, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        """One interval for both branches (stream_pump.KEEPALIVE_INTERVAL_SECONDS):
+        a slow tool loop gets keepalives at that cadence, not after a
+        hard-coded 30 s."""
+        import time
+
+        from agentic_project_service.services import stream_pump
+
+        monkeypatch.setattr(stream_pump, "KEEPALIVE_INTERVAL_SECONDS", 0.02)
+
+        def slow_run(messages, *, context=None, tools=None, **kwargs):
+            time.sleep(0.3)
+            return _make_fake_agent_output("ok")
+
+        with patch("agentic.agent.agent.Agent.run", side_effect=slow_run):
+            resp = client.post(
+                f"/api/agents/{react_agent_id}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=True,
+            )
+            assert resp.status_code == 200
+        assert _has_keepalive_comment(resp.get_data())
+
 
 class TestReActClientDisconnect:
     def test_a_disconnect_mid_run_is_not_labelled_pre_stream(
@@ -877,6 +903,74 @@ class TestChatStyleKeepalive:
         (complete,) = [e for e in events if e.get("event") == "complete"]
         assert complete["content"] == "after thinking"
         assert complete["status"] == "completed"
+
+    def test_a_disconnect_after_keepalives_hands_the_rest_to_the_finisher(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        """The client leaves mid-answer: after keepalives, while the first
+        chunk's delta is being sent. The background finisher must read the
+        rest of the stream from the pump and save the WHOLE answer, the
+        chunk that was in flight at the disconnect included."""
+        import threading
+        import time
+
+        from agentic.execution.status import ExecutionStatus
+
+        from agentic_project_service.services import stream_pump
+
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        monkeypatch.setattr(stream_pump, "KEEPALIVE_INTERVAL_SECONDS", 0.02)
+        think = threading.Event()
+        rest = threading.Event()
+
+        def staged_stream(self, messages, *, on_content_delta=None, **kwargs):
+            think.wait(timeout=10)  # reasoning: silent until released
+            on_content_delta("after ")
+            yield "after "
+            rest.wait(timeout=10)  # the client leaves before this part
+            on_content_delta("thinking")
+            yield "thinking"
+            out = _make_fake_agent_output("after thinking")
+            out.status = ExecutionStatus.COMPLETED
+            out.reasoning_artifact = None
+            out.reasoning_requested = False
+            return out
+
+        with patch("agentic.agent.agent.Agent.stream", staged_stream):
+            resp = client.post(
+                f"/api/agents/{chat_agent_id}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=False,
+            )
+            assert resp.status_code == 200
+            frames = iter(resp.response)
+            seen = b""
+            while b": keepalive" not in seen:
+                seen += next(frames)
+            think.set()
+            while b'"content_delta"' not in seen:
+                seen += next(frames)
+            # Disconnect: the generator is suspended on the first delta.
+            resp.close()
+            rest.set()
+
+        (run_id,) = {e["run_id"] for e in _parse_sse_events(seen) if e.get("event") == "start"}
+        deadline = time.monotonic() + 10
+        row = None
+        while time.monotonic() < deadline:
+            with app.app_context():
+                row = db.session.execute(
+                    text('SELECT status, content FROM "ai".agent_runs WHERE run_id = :rid'),
+                    {"rid": run_id},
+                ).fetchone()
+                db.session.remove()
+            if row is not None and row[0] != "running":
+                break
+            time.sleep(0.05)
+        assert row is not None
+        assert row[0] == "completed"
+        assert row[1] == "after thinking"
 
 
 class TestChatStyleBackgroundFinish:
