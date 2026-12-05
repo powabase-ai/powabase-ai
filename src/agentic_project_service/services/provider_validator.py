@@ -49,8 +49,6 @@ HARD_FAIL_STATUSES = {401, 403}
 #                                  404 "Not Found" for any key)
 #   429 / 5xx / network/timeout  → soft fail, like every other provider (row
 #                                  stored with is_valid=False)
-# The control plane's Berget validator (agentic-monorepo) applies the same
-# rules, base URL and timeout, so a key the CP accepts is accepted here too.
 BERGET_DEFAULT_API_BASE = "https://api.berget.ai/v1"
 BERGET_PROBE_MODEL = "zai-org/GLM-5.3-Flash"
 BERGET_PROBE_TIMEOUT_SECONDS = 20
