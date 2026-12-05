@@ -196,3 +196,90 @@ def test_text_budget_defaults_to_a_bounded_value():
     assert "passage text of hit 3" in "\n".join(_texts(blocks))
     assert "y" * 100 not in "\n".join(_texts(blocks))
     assert diag["items_dropped"] == 1
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "flat"])
+class TestTextBudgetSetting:
+    def test_zero_turns_the_text_fallback_off(self, grouped):
+        hits = [_hit(n) for n in range(1, 6)]
+
+        blocks, diag = _format(
+            hits, max_tokens=TWO_IMAGES, grouped=grouped, overflow_text_max_tokens=0
+        )
+
+        joined = "\n".join(_texts(blocks))
+        assert "passage text of hit" not in joined
+        assert "3 further search results were omitted" in blocks[-1]["text"]
+        assert diag["included_indices"] == [0, 1]
+        assert diag["items_included_as_text"] == 0
+
+    def test_the_text_budget_never_exceeds_the_image_budget(self, grouped):
+        hits = [_hit(n) for n in range(1, 4)]
+        hits[2].text = "z" * (4 * (TWO_IMAGES + 50))  # fits 10**6, not TWO_IMAGES
+
+        blocks, diag = _format(
+            hits, max_tokens=TWO_IMAGES, grouped=grouped, overflow_text_max_tokens=10**6
+        )
+
+        assert diag["overflow_text_token_limit"] == TWO_IMAGES
+        assert diag["included_indices"] == [0, 1]
+        assert "1 further search result was omitted" in blocks[-1]["text"]
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "flat"])
+@pytest.mark.parametrize("empty", ["", "   \n "], ids=["empty", "whitespace"])
+class TestImageHitWithoutText:
+    """A hit whose image does not fit and that has no extracted text has
+    nothing to show as text, so it is counted as omitted instead."""
+
+    def test_no_empty_text_block_and_the_hit_is_counted(self, grouped, empty):
+        hits = [_hit(n) for n in range(1, 5)]
+        hits[2].text = empty
+
+        blocks, diag = _format(hits, max_tokens=TWO_IMAGES, grouped=grouped)
+
+        texts = _texts(blocks)
+        assert not any("[3]" in t for t in texts)
+        assert "passage text of hit 4" in "\n".join(texts)
+        assert "1 further search result was omitted" in texts[-1]
+        assert diag["included_indices"] == [0, 1, 3]
+        assert diag["items_dropped"] == 1
+
+    def test_its_document_header_is_not_left_behind(self, grouped, empty):
+        hits = [_hit(n) for n in range(1, 5)]
+        hits[2].text = empty
+
+        blocks, _ = _format(hits, max_tokens=TWO_IMAGES, grouped=grouped)
+
+        assert "report-3.pdf" not in "\n".join(_texts(blocks))
+
+
+def _text_hit(n: int, text: str | None = None) -> RetrievedItem:
+    hit = _hit(n)
+    hit.text = text or f"passage text of hit {n}"
+    return hit
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "flat"])
+class TestTextModeOmissions:
+    """The text-only path drops hits past the budget too; it now says so."""
+
+    def test_dropped_hits_are_counted_at_the_end(self, grouped):
+        hits = [_text_hit(1), _text_hit(2, "x" * 4000), _text_hit(3), _text_hit(4)]
+
+        content, diag = format_items_as_context(hits, max_tokens=200, group_by_document=grouped)
+
+        assert isinstance(content, str)
+        assert "passage text of hit 1" in content
+        last = content.split("\n\n")[-1]
+        assert "3 further search results were omitted" in last
+        assert "refine" in last.lower()
+        assert diag["items_dropped"] == 3
+
+    def test_no_line_when_everything_fits(self, grouped):
+        hits = [_text_hit(n) for n in range(1, 4)]
+
+        content, diag = format_items_as_context(hits, max_tokens=64000, group_by_document=grouped)
+
+        assert "omitted" not in content
+        assert diag["items_dropped"] == 0
