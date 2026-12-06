@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 
 HARD_FAIL_STATUSES = {401, 403}
 
+# Every validator below is called with redirects off: a 3xx is not the
+# provider's verdict on the key, so it is a soft failure. Followed, a redirect
+# to another host that answers 200 would make any key valid, and requests only
+# drops the Authorization header on a host change (not x-api-key, nor a key in
+# the query string).
+
 # Berget AI has no key-authenticated read endpoint: GET /v1/models is public
 # (200 for any key, or none), and its account endpoints (/v1/users/me,
 # /v1/api-keys) want a console session, so they 401 even for a good API key.
@@ -73,14 +79,46 @@ _BERGET_PROBE_BROKEN_CODES = {404: "model_not_found", 400: "VALIDATION_ERROR"}
 #                                  (a proxy, or a wrong LYCEUM_API_BASE
 #                                  answering in Lyceum's place), 404 (what a
 #                                  base URL without /openai/v1 gets for any
-#                                  key), 429, 5xx, and a network error or
+#                                  key), a 3xx (redirects are not followed),
+#                                  400, 402, 429, 5xx, and a network error or
 #                                  timeout. None of them says anything about
 #                                  the key, so none can make it valid, and
 #                                  none blocks the save.
+#   A 200 whose ``data`` is an empty list is valid: the key authenticated.
 LYCEUM_DEFAULT_API_BASE = "https://api.lyceum.technology/openai/v1"
 LYCEUM_VALIDATION_TIMEOUT_SECONDS = 10
 # Lyceum's error.type on the 401 it answers for a key it does not accept.
 LYCEUM_BAD_KEY_TYPE = "unauthorized_error"
+
+
+def key_format_error(api_key: str) -> str | None:
+    """Why ``api_key`` cannot be a provider key, or None when its format is fine.
+
+    Call it on the key with its leading and trailing whitespace already
+    stripped. Every provider's keys are one line of printable ASCII, so a key
+    that still holds whitespace, a control character or a non-ASCII character
+    was mangled on the way in (a key wrapped across lines, an invisible
+    zero-width space picked up by a copy). Such a key is refused before any
+    HTTP request: it cannot work, and requests and http.client put a header
+    value they refuse, i.e. the key, into their exception text.
+
+    The answer names the kind of character, never the character or the key.
+    """
+    for ch in api_key:
+        if ch.isspace():
+            what = "whitespace (a space or a line break)"
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            what = "a control character"
+        elif ord(ch) > 0x7E:
+            what = "a non-ASCII character (for example an invisible zero-width space)"
+        else:
+            continue
+        return (
+            f"The API key contains {what}. Provider keys are a single line of "
+            f"plain ASCII characters: copy the key again and paste it without "
+            f"spaces or line breaks."
+        )
+    return None
 
 
 @dataclass
@@ -107,7 +145,15 @@ def is_hard_fail(result: ValidationResult) -> bool:
 
 
 def validate_provider_key(provider: str, api_key: str) -> ValidationResult:
-    """Call the provider's lightweight auth/list endpoint to verify the key."""
+    """Call the provider's lightweight auth/list endpoint to verify the key.
+
+    A key :func:`key_format_error` refuses is rejected without a request.
+    """
+    format_error = key_format_error(api_key)
+    if format_error:
+        return ValidationResult(
+            ok=False, provider_status=None, error=format_error, key_rejected=True
+        )
     if provider == "berget":
         return _validate_berget(api_key)
     if provider == "lyceum":
@@ -118,10 +164,9 @@ def validate_provider_key(provider: str, api_key: str) -> ValidationResult:
         return ValidationResult(ok=True, provider_status=None, error=None)
 
     try:
-        resp = requests.get(endpoint, headers=headers, timeout=10)
-    except requests.RequestException as exc:
-        logger.warning("Provider validation network error (%s): %s", provider, exc)
-        return ValidationResult(ok=False, provider_status=None, error=str(exc))
+        resp = requests.get(endpoint, headers=headers, timeout=10, allow_redirects=False)
+    except _REQUEST_FAILURES as exc:
+        return _request_failed(provider, exc)
 
     if resp.status_code == 200:
         return ValidationResult(ok=True, provider_status=200, error=None)
@@ -151,10 +196,10 @@ def _validate_berget(api_key: str) -> ValidationResult:
                 "max_tokens": 1,
             },
             timeout=BERGET_PROBE_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
-    except requests.RequestException as exc:
-        logger.warning("Provider validation network error (berget): %s", exc)
-        return ValidationResult(ok=False, provider_status=None, error=str(exc))
+    except _REQUEST_FAILURES as exc:
+        return _request_failed("berget", exc, base_env="BERGET_API_BASE")
 
     status = resp.status_code
     if status == 200:
@@ -223,10 +268,10 @@ def _validate_lyceum(api_key: str) -> ValidationResult:
             url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=LYCEUM_VALIDATION_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
-    except requests.RequestException as exc:
-        logger.warning("Provider validation network error (lyceum): %s", exc)
-        return ValidationResult(ok=False, provider_status=None, error=str(exc))
+    except _REQUEST_FAILURES as exc:
+        return _request_failed("lyceum", exc, base_env="LYCEUM_API_BASE")
 
     status = resp.status_code
     body = _json_body(resp)
@@ -258,11 +303,23 @@ def _validate_lyceum(api_key: str) -> ValidationResult:
         # Hard fail via HARD_FAIL_STATUSES.
         return ValidationResult(ok=False, provider_status=401, error=error)
 
-    if status in HARD_FAIL_STATUSES or status == 404:
+    if status == 404 or (status in HARD_FAIL_STATUSES and not error_type):
+        # GET /models never answers 404 at the right base, and Lyceum's own
+        # errors always carry error.type: this answer came from something else.
         logger.error(
+            "Lyceum key validation: HTTP %s (type %s) from %s is not an answer "
+            "Lyceum gives at its /models endpoint; is LYCEUM_API_BASE wrong (it "
+            "must end in /openai/v1)? Key stored as not validated",
+            status,
+            error_type,
+            url,
+        )
+    elif status in HARD_FAIL_STATUSES:
+        # A JSON error with a type, so most likely Lyceum's own answer, but
+        # not its verdict on a bad key (401 unauthorized_error).
+        logger.warning(
             "Lyceum key validation: HTTP %s (type %s) from %s is not Lyceum's answer "
-            "to a bad key (401 %s); is LYCEUM_API_BASE wrong (it must end in "
-            "/openai/v1)? Key stored as not validated",
+            "to a bad key (401 %s); key stored as not validated",
             status,
             error_type,
             url,
@@ -274,6 +331,47 @@ def _validate_lyceum(api_key: str) -> ValidationResult:
         provider_status=status,
         error=error,
         not_a_key_verdict=status in HARD_FAIL_STATUSES,
+    )
+
+
+# What a validation request can raise before or instead of an answer. Besides
+# requests' own errors, http.client raises a plain ValueError for a header
+# value it refuses and str.encode a UnicodeEncodeError (a ValueError) for a
+# non-latin-1 one; key_format_error keeps a key from getting that far.
+_REQUEST_FAILURES = (requests.RequestException, ValueError)
+
+# The errors requests raises for a base URL it cannot use at all (no scheme,
+# an unknown scheme, no host): an operator's *_API_BASE, not the network.
+_BAD_URL_ERRORS = (
+    requests.exceptions.MissingSchema,
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.InvalidURL,
+)
+
+
+def _request_failed(provider: str, exc: Exception, base_env: str | None = None) -> ValidationResult:
+    """The soft failure for a validation request that got no answer.
+
+    Logs and returns the exception's type name only, never its text: requests
+    and http.client put the request's URL or header values, i.e. the key, into
+    the text of some of their exceptions.
+    """
+    name = type(exc).__name__
+    if base_env and isinstance(exc, _BAD_URL_ERRORS):
+        logger.error(
+            "Provider key validation (%s): the URL built from %s is not usable (%s); "
+            "is %s wrong (it must be a full https:// URL)? Key stored as not validated",
+            provider,
+            base_env,
+            name,
+            base_env,
+        )
+    else:
+        logger.warning("Provider validation network error (%s): %s", provider, name)
+    return ValidationResult(
+        ok=False,
+        provider_status=None,
+        error=f"Could not reach the provider to check the key ({name})",
     )
 
 

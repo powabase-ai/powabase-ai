@@ -203,6 +203,24 @@ def test_validate_good_key_lists_models_and_spends_no_tokens(no_lyceum_env):
 
 
 @responses.activate
+def test_validate_empty_model_list_is_valid(no_lyceum_env):
+    """A 200 whose data is an empty list is still Lyceum's /models answering:
+    the key authenticated."""
+    responses.get(MODELS_URL, json={"object": "list", "data": []}, status=200)
+
+    result = validate_provider_key("lyceum", "lk_good")
+
+    assert result == ValidationResult(ok=True, provider_status=200, error=None)
+
+
+@responses.activate
+def test_validate_bad_key_type_with_padding_is_still_a_hard_fail(no_lyceum_env):
+    responses.get(MODELS_URL, json=_lyceum_error(f" {LYCEUM_BAD_KEY_TYPE} "), status=401)
+
+    assert is_hard_fail(validate_provider_key("lyceum", "lk_bad"))
+
+
+@responses.activate
 def test_validate_bad_key_is_hard_fail(no_lyceum_env):
     """Lyceum's answer for a bad, unknown or missing key."""
     responses.get(MODELS_URL, json=BAD_KEY, status=401)
@@ -337,6 +355,32 @@ def test_validate_unexpected_401_403_404_is_logged_pointing_at_the_base(
 
 @responses.activate
 @pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (403, _lyceum_error("forbidden_error", "not allowed")),
+        (401, _lyceum_error("invalid_request_error")),
+    ],
+    ids=["403-forbidden-error", "401-other-type"],
+)
+def test_validate_lyceum_json_refusal_is_a_warning_not_a_base_url_error(
+    no_lyceum_env, caplog, status, body
+):
+    """A 401/403 with a typed JSON error is most likely Lyceum itself refusing
+    the check: logged as a WARNING, without blaming LYCEUM_API_BASE."""
+    responses.get(MODELS_URL, json=body, status=status)
+
+    with caplog.at_level(logging.WARNING, logger="agentic_project_service"):
+        result = validate_provider_key("lyceum", "lk_some")
+
+    assert not is_hard_fail(result)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert str(status) in warning.getMessage()
+    assert "LYCEUM_API_BASE" not in warning.getMessage()
+
+
+@responses.activate
+@pytest.mark.parametrize(
     "exc",
     [requests.ConnectionError("unreachable"), requests.Timeout("read timed out")],
     ids=["network", "timeout"],
@@ -447,7 +491,7 @@ def _upsert_with(result):
         patch.object(akeys_route, "AIProviderKey") as model,
     ):
         db.session.query.return_value.filter_by.return_value.first.return_value = None
-        _, created = akeys_route._upsert_key("lyceum", "lk_key")
+        _, created, _ = akeys_route._upsert_key("lyceum", "lk_key")
     return created, model.call_args.kwargs
 
 

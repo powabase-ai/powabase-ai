@@ -460,7 +460,7 @@ def test_upsert_stores_berget_row_validity_from_the_probe(result, is_valid):
         patch.object(akeys_route, "AIProviderKey") as model,
     ):
         db.session.query.return_value.filter_by.return_value.first.return_value = None
-        _, created = akeys_route._upsert_key("berget", "berget-key")
+        _, created, _ = akeys_route._upsert_key("berget", "berget-key")
 
     assert created is True
     assert model.call_args.kwargs["is_valid"] is is_valid

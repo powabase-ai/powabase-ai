@@ -10,7 +10,7 @@ Endpoints (all under /api/ai-provider-keys):
 
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from flask import Blueprint, jsonify, request
 
@@ -22,7 +22,12 @@ from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
 )
 from ..services.encryption import encrypt_api_key
-from ..services.provider_validator import is_hard_fail, validate_provider_key
+from ..services.provider_validator import (
+    ValidationResult,
+    is_hard_fail,
+    key_format_error,
+    validate_provider_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,27 +36,60 @@ ai_provider_keys_bp = Blueprint("ai_provider_keys", __name__, url_prefix="/api/a
 ALLOWED_PROVIDERS = {"openai", "anthropic", "google", "openrouter", "berget", "lyceum"}
 
 
-def _upsert_key(provider: str, api_key: str) -> tuple[AIProviderKey, bool]:
+def _clean_key(value: object) -> tuple[str, str | None]:
+    """``(key, error)``: the submitted key with its outer whitespace stripped,
+    and why it cannot be a provider key (None when it can, or when it is empty
+    and so a missing value for the caller to handle)."""
+    if not isinstance(value, str):
+        return "", "api_key must be a string"
+    key = value.strip()
+    return key, key_format_error(key) if key else None
+
+
+def _saved_key_dict(row: AIProviderKey, result: ValidationResult) -> dict:
+    """The saved row, plus why the check did not confirm the key.
+
+    ``validation_error`` is None when the key was confirmed; otherwise it is
+    the reason the row was stored with ``is_valid=false`` (the provider could
+    not be reached, answered 429/5xx, ...). It is not stored, so only the
+    response to the save carries it.
+    """
+    data = row.to_dict()
+    data["validation_error"] = None if result.ok else result.error
+    return data
+
+
+def _upsert_key(provider: str, api_key: str) -> tuple[AIProviderKey, bool, ValidationResult]:
     """Validate, encrypt, and upsert a single provider key.
 
-    Returns (row, created) where created=True when a new row was inserted.
+    Returns (row, created, result) where created=True when a new row was
+    inserted and result is the validator's answer.
     Raises ValueError with a field-level message on hard-fail validation.
     Stores the row with is_valid=False / last_validated_at=NULL on soft failures.
     """
     result = validate_provider_key(provider, api_key)
     if is_hard_fail(result):
         raise ValueError(result.error or f"Provider rejected key (HTTP {result.provider_status})")
+    if not result.ok:
+        # The row is stored but the resolver and the run gates skip it until
+        # the key is saved again, so leave a trace of why.
+        logger.warning(
+            "Provider key for %s stored as not validated (provider HTTP status %s); "
+            "it is not used until it is saved again and validates",
+            provider,
+            result.provider_status,
+        )
 
     encrypted = encrypt_api_key(api_key)
     is_valid = result.ok
-    last_validated_at = datetime.now(timezone.utc) if result.ok else None
+    last_validated_at = datetime.now(UTC) if result.ok else None
 
     existing = db.session.query(AIProviderKey).filter_by(provider=provider).first()
     if existing:
         existing.api_key_encrypted = encrypted
         existing.is_valid = is_valid
         existing.last_validated_at = last_validated_at
-        return existing, False
+        return existing, False, result
     else:
         row = AIProviderKey(
             provider=provider,
@@ -60,7 +98,7 @@ def _upsert_key(provider: str, api_key: str) -> tuple[AIProviderKey, bool]:
             last_validated_at=last_validated_at,
         )
         db.session.add(row)
-        return row, True
+        return row, True, result
 
 
 @ai_provider_keys_bp.route("", methods=["GET"])
@@ -117,27 +155,33 @@ def platform_supported():
 @ai_provider_keys_bp.route("", methods=["POST"])
 @require_service_role
 def upsert_key():
-    """Upsert a single provider key. Body: {provider, api_key}."""
-    data = request.get_json(silent=True) or {}
-    provider = data.get("provider", "").strip().lower()
-    api_key = data.get("api_key", "").strip()
+    """Upsert a single provider key. Body: {provider, api_key}.
 
-    if not provider or not api_key:
+    The response is the saved row plus ``validation_error`` (see
+    :func:`_saved_key_dict`).
+    """
+    data = request.get_json(silent=True) or {}
+    provider = str(data.get("provider") or "").strip().lower()
+    api_key, key_error = _clean_key(data.get("api_key", ""))
+
+    if not provider or not (api_key or key_error):
         return jsonify({"error": "provider and api_key are required"}), 400
     if provider not in ALLOWED_PROVIDERS:
         return jsonify(
             {"error": f"Unknown provider: {provider}. Allowed: {sorted(ALLOWED_PROVIDERS)}"}
         ), 400
+    if key_error:
+        return jsonify({"error": "Validation failed", "fields": {provider: key_error}}), 400
 
     try:
-        row, created = _upsert_key(provider, api_key)
+        row, created, result = _upsert_key(provider, api_key)
         db.session.commit()
     except ValueError as exc:
         db.session.rollback()
         return jsonify({"error": "Validation failed", "fields": {provider: str(exc)}}), 400
 
     status = 201 if created else 200
-    return jsonify(row.to_dict()), status
+    return jsonify(_saved_key_dict(row, result)), status
 
 
 @ai_provider_keys_bp.route("", methods=["PUT"])
@@ -146,19 +190,28 @@ def batch_upsert_keys():
     """Batch upsert. Body: {openai?, anthropic?, google?, openrouter?, berget?, lyceum?}.
 
     Null/empty values are no-ops. On any hard-fail, the entire batch is
-    rolled back and a 400 with field-level errors is returned.
+    rolled back and a 400 with field-level errors is returned. A key whose
+    format is wrong fails the batch before any provider is called. Each saved
+    row carries ``validation_error`` (see :func:`_saved_key_dict`).
     """
     data = request.get_json(silent=True) or {}
-
-    updates = {
-        p: v
-        for p, v in data.items()
-        if p in ALLOWED_PROVIDERS and v  # skip null/empty
-    }
 
     unknown = [p for p in data if p not in ALLOWED_PROVIDERS]
     if unknown:
         return jsonify({"error": f"Unknown providers: {unknown}"}), 400
+
+    updates: dict[str, str] = {}
+    format_errors: dict[str, str] = {}
+    for p, v in data.items():
+        if not v:  # null/empty: no-op
+            continue
+        key, key_error = _clean_key(v)
+        if key_error:
+            format_errors[p] = key_error
+        elif key:  # whitespace only: no-op as well
+            updates[p] = key
+    if format_errors:
+        return jsonify({"error": "Validation failed", "fields": format_errors}), 400
 
     if not updates:
         # Nothing to do — return current state
@@ -168,8 +221,8 @@ def batch_upsert_keys():
     results = []
     try:
         for provider, api_key in updates.items():
-            row, _ = _upsert_key(provider, api_key)
-            results.append(row)
+            row, _, result = _upsert_key(provider, api_key)
+            results.append((row, result))
         db.session.commit()
     except ValueError as exc:
         db.session.rollback()
@@ -177,7 +230,7 @@ def batch_upsert_keys():
         # (exc message already contains the reason; provider is in scope from loop)
         return jsonify({"error": "Validation failed", "fields": {provider: str(exc)}}), 400
 
-    return jsonify([r.to_dict() for r in results])
+    return jsonify([_saved_key_dict(row, result) for row, result in results])
 
 
 @ai_provider_keys_bp.route("/<provider>", methods=["DELETE"])
@@ -196,15 +249,20 @@ def delete_key(provider: str):
 @ai_provider_keys_bp.route("/validate", methods=["POST"])
 @require_service_role
 def validate_key():
-    """Validate a key without storing it. Body: {provider, api_key}."""
-    data = request.get_json(silent=True) or {}
-    provider = data.get("provider", "").strip().lower()
-    api_key = data.get("api_key", "").strip()
+    """Validate a key without storing it. Body: {provider, api_key}.
 
-    if not provider or not api_key:
+    A key whose format is wrong answers 400 without calling the provider.
+    """
+    data = request.get_json(silent=True) or {}
+    provider = str(data.get("provider") or "").strip().lower()
+    api_key, key_error = _clean_key(data.get("api_key", ""))
+
+    if not provider or not (api_key or key_error):
         return jsonify({"error": "provider and api_key are required"}), 400
     if provider not in ALLOWED_PROVIDERS:
         return jsonify({"error": f"Unknown provider: {provider}"}), 400
+    if key_error:
+        return jsonify({"is_valid": False, "error": key_error}), 400
 
     result = validate_provider_key(provider, api_key)
     payload: dict = {"is_valid": result.ok}
