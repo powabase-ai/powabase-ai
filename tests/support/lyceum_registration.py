@@ -121,23 +121,18 @@ def ensure_lyceum_registered() -> None:
     }
     registered = register_provider()
     if registered:
-        # Deep-copied: litellm's model map never shares an object with
+        # As agentic does (powabase-ai/agentic#57 at 0ca07ee), in one
+        # register_model call: the full entry for a model litellm's map lacks,
+        # only the three keys measured against the API for one it has, so
+        # GLM-5.3 never reports taking images whatever an entry of litellm's
+        # says. Deep-copied: litellm's model map never shares an object with
         # LYCEUM_MODELS or with another entry.
-        missing = {
-            model: copy.deepcopy(entry)
-            for model, entry in models.items()
-            if model not in litellm.model_cost
-        }
-        if missing:
-            litellm.register_model(missing)
-        # As agentic does: the two values measured against the API hold
-        # whichever entry is in litellm's model map.
+        measured_keys = ("max_input_tokens", "reasoning_effort_levels", "supports_vision")
         litellm.register_model(
             {
-                model: {
-                    "max_input_tokens": entry["max_input_tokens"],
-                    "reasoning_effort_levels": entry["reasoning_effort_levels"],
-                }
+                model: copy.deepcopy(entry)
+                if model not in litellm.model_cost
+                else {key: copy.deepcopy(entry[key]) for key in measured_keys}
                 for model, entry in models.items()
             }
         )
