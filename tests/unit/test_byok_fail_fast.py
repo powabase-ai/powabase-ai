@@ -42,6 +42,7 @@ def no_platform_keys(monkeypatch):
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
         "BERGET_API_KEY",
+        "LYCEUM_API_KEY",
     ):
         monkeypatch.delenv(env, raising=False)
 

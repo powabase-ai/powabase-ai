@@ -119,6 +119,58 @@ class TestPostKey:
         assert "No subscription found" in resp.get_json()["fields"]["berget"]
         assert client.get(BASE, headers=auth_headers).get_json() == []
 
+    def test_post_lyceum_key_is_stored(self, client, mock_auth, auth_headers, mocker):
+        mocker.patch(
+            "agentic_project_service.routes.ai_provider_keys.validate_provider_key",
+            return_value=_ok_result(),
+        )
+        resp = _post_key(client, auth_headers, "lyceum", "lk_valid")
+        assert resp.status_code == 201
+        data = resp.get_json()
+        assert data["provider"] == "lyceum"
+        assert data["is_valid"] is True
+
+    def test_post_lyceum_bad_key_is_rejected_not_stored(
+        self, client, mock_auth, auth_headers, mocker
+    ):
+        """Lyceum's own 401 for a key it does not accept fails the save."""
+        from agentic_project_service.services.provider_validator import ValidationResult
+
+        mocker.patch(
+            "agentic_project_service.routes.ai_provider_keys.validate_provider_key",
+            return_value=ValidationResult(
+                ok=False,
+                provider_status=401,
+                error="Provider returned 401: not authenticated",
+            ),
+        )
+        resp = _post_key(client, auth_headers, "lyceum", "lk_bad")
+        assert resp.status_code == 400
+        assert "not authenticated" in resp.get_json()["fields"]["lyceum"]
+        assert client.get(BASE, headers=auth_headers).get_json() == []
+
+    def test_post_lyceum_401_that_is_not_lyceums_answer_stores_row_as_invalid(
+        self, client, mock_auth, auth_headers, mocker
+    ):
+        """A 401 without Lyceum's JSON error (a proxy, a wrong API base) says
+        nothing about the key: the row is saved, marked as not validated."""
+        from agentic_project_service.services.provider_validator import ValidationResult
+
+        mocker.patch(
+            "agentic_project_service.routes.ai_provider_keys.validate_provider_key",
+            return_value=ValidationResult(
+                ok=False,
+                provider_status=401,
+                error="Provider returned 401",
+                not_a_key_verdict=True,
+            ),
+        )
+        resp = _post_key(client, auth_headers, "lyceum", "lk_unknown")
+        assert resp.status_code == 201
+        data = resp.get_json()
+        assert data["is_valid"] is False
+        assert data["last_validated_at"] is None
+
     def test_post_missing_fields_returns_400(self, client, mock_auth, auth_headers):
         resp = client.post(BASE, json={"provider": "openai"}, headers=auth_headers)
         assert resp.status_code == 400

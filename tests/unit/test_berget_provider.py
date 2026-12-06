@@ -136,7 +136,13 @@ def test_berget_is_a_storable_byok_provider():
     return_value={"role": "service_role", "is_service_role": True},
 )
 def test_platform_supported_lists_berget_when_env_key_set(_jwt, monkeypatch):
-    for env in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"):
+    for env in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LYCEUM_API_KEY",
+    ):
         monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv("BERGET_API_KEY", "env-berget-key")
     app = Flask(__name__)
@@ -511,9 +517,9 @@ def test_berget_models_are_kept_out_of_the_copilot_setting(model):
     assert model not in SETTINGS_REGISTRY["copilot_model"].choices
 
 
-def test_copilot_setting_keeps_every_non_berget_model():
+def test_copilot_setting_keeps_every_non_berget_non_lyceum_model():
     assert SETTINGS_REGISTRY["copilot_model"].choices == [
-        m for m in _LLM_MODEL_CHOICES if not m.startswith("berget/")
+        m for m in _LLM_MODEL_CHOICES if not m.startswith(("berget/", "lyceum/"))
     ]
 
 

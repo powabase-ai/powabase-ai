@@ -28,6 +28,11 @@ _PROVIDER_ENV = {
     # BERGET_API_BASE), so get_llm_provider("berget/<org>/<model>") returns
     # "berget" — the same name the BYOK row is stored under, so no alias.
     "berget": "BERGET_API_KEY",
+    # Lyceum (OpenAI-compatible), registered by powabase-agentic the same way
+    # (base https://api.lyceum.technology/openai/v1, overridable via
+    # LYCEUM_API_BASE): get_llm_provider("lyceum/<org>/<model>") returns
+    # "lyceum", the name the BYOK row is stored under, so no alias either.
+    "lyceum": "LYCEUM_API_KEY",
 }
 
 # Some providers' BYOK row uses a different name than litellm's provider

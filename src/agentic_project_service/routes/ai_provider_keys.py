@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 ai_provider_keys_bp = Blueprint("ai_provider_keys", __name__, url_prefix="/api/ai-provider-keys")
 
-ALLOWED_PROVIDERS = {"openai", "anthropic", "google", "openrouter", "berget"}
+ALLOWED_PROVIDERS = {"openai", "anthropic", "google", "openrouter", "berget", "lyceum"}
 
 
 def _upsert_key(provider: str, api_key: str) -> tuple[AIProviderKey, bool]:
@@ -143,7 +143,7 @@ def upsert_key():
 @ai_provider_keys_bp.route("", methods=["PUT"])
 @require_service_role
 def batch_upsert_keys():
-    """Batch upsert. Body: {openai?, anthropic?, google?, openrouter?, berget?}.
+    """Batch upsert. Body: {openai?, anthropic?, google?, openrouter?, berget?, lyceum?}.
 
     Null/empty values are no-ops. On any hard-fail, the entire batch is
     rolled back and a 400 with field-level errors is returned.
