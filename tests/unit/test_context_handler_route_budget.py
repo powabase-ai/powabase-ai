@@ -16,6 +16,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from agentic_project_service.routes import context_handlers as ch_routes
+from agentic_project_service.services.context_handler import RUNTIME_CONTEXT_MODE_KEY
 
 
 def _client():
@@ -40,6 +41,7 @@ def _post(body, settings=None):
 
     def _fake_execute(db_session, query, knowledge_base_configs, max_context_tokens):
         recorded["max_context_tokens"] = max_context_tokens
+        recorded["knowledge_base_configs"] = knowledge_base_configs
         return "handler-1", {
             "status": "COMPLETED",
             "formatted_context": "",
@@ -76,3 +78,12 @@ def test_an_explicit_budget_still_wins():
     )
 
     assert recorded["max_context_tokens"] == 4321
+
+
+def test_the_reserved_runtime_override_key_is_stripped_from_caller_input():
+    forged = {"id": "kb-1", "top_k": 3, RUNTIME_CONTEXT_MODE_KEY: "text"}
+    response, recorded = _post({"query": "q", "knowledge_bases": [forged]})
+
+    assert response.status_code == 201
+    assert recorded["knowledge_base_configs"] == [{"id": "kb-1", "top_k": 3}]
+    assert response.get_json()["knowledge_base_configs"] == [{"id": "kb-1", "top_k": 3}]

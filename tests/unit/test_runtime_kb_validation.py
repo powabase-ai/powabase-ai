@@ -267,3 +267,30 @@ def test_all_valid_keys_entry_passes():
     )
     assert err is None
     assert configs == [entry]
+
+
+def test_context_mode_text_and_image_are_accepted_and_kept():
+    entries = [{"id": _KB_1, "context_mode": "text"}, {"id": _KB_2, "context_mode": "image"}]
+    configs, err = validate_runtime_knowledge_bases(
+        {"runtime_knowledge_bases": entries}, _db_returning_ids([_KB_1, _KB_2])
+    )
+    assert err is None
+    assert [c["context_mode"] for c in configs] == ["text", "image"]
+
+
+def test_context_mode_other_values_rejected():
+    for bad in ("x", "TEXT", "", 1, True, ["text"], {}):
+        _, err = validate_runtime_knowledge_bases(
+            {"runtime_knowledge_bases": [{"id": _KB_1, "context_mode": bad}]},
+            _db_returning_ids([_KB_1]),
+        )
+        assert err == f"invalid context_mode: {bad!r}"
+
+
+def test_context_mode_null_means_absent():
+    configs, err = validate_runtime_knowledge_bases(
+        {"runtime_knowledge_bases": [{"id": _KB_1, "context_mode": None}]},
+        _db_returning_ids([_KB_1]),
+    )
+    assert err is None
+    assert "context_mode" not in configs[0]

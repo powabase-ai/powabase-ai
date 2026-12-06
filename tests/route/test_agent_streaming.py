@@ -1846,3 +1846,45 @@ class TestPausedRunsAreRegisteredUnderTheCaller:
     ):
         owners = self._registered_owners(client, react_agent_id, auth_headers, monkeypatch)
         assert owners == [None]
+
+
+class TestPreloadKbsCannotSetTheReservedKey:
+    """The per-run context_mode override belongs to runtime_knowledge_bases.
+
+    A preload `knowledge_bases` entry that carries the reserved key must reach
+    the retrieval without it.
+    """
+
+    def test_the_reserved_key_is_stripped_before_the_retrieval(
+        self, client, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        from agentic_project_service.routes import agents as agents_route
+        from agentic_project_service.services.context_handler import (
+            RUNTIME_CONTEXT_MODE_KEY,
+        )
+
+        seen = {}
+
+        def fake_create_and_execute(**kwargs):
+            seen["configs"] = kwargs["knowledge_base_configs"]
+            raise RuntimeError("stop after capture")  # the route logs and carries on
+
+        monkeypatch.setattr(agents_route, "create_and_execute", fake_create_and_execute)
+        monkeypatch.setattr(agents_route, "check_model_available", lambda model: None)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        kb_id = str(uuid.uuid4())
+        with patch(
+            "agentic.agent.agent.Agent.run",
+            side_effect=lambda messages, **kw: _make_fake_agent_output("ok"),
+        ):
+            resp = client.post(
+                f"/api/agents/{react_agent_id}/run/stream",
+                json={
+                    "message": "go",
+                    "knowledge_bases": [{"id": kb_id, RUNTIME_CONTEXT_MODE_KEY: "text"}],
+                },
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        assert seen["configs"] == [{"id": kb_id}]

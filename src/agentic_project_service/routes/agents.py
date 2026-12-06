@@ -67,6 +67,7 @@ from ..services.context_handler import (
     create_and_execute,
     get_context_handler,
     make_lightweight_retrieved_context,
+    strip_reserved_kb_keys,
     strip_tool_call_images,
 )
 from ..services.citations import (
@@ -1582,7 +1583,8 @@ def run_agent(agent_id: str):
     shape_error = session_id_error(session_id)
     if shape_error:
         return jsonify({"error": shape_error}), 400
-    knowledge_bases = data.get("knowledge_bases", [])
+    # The per-run context_mode override is reserved for runtime_knowledge_bases.
+    knowledge_bases = strip_reserved_kb_keys(data.get("knowledge_bases", []))
 
     # Validate mutual exclusivity of context sources
     context_sources = sum(
@@ -1978,7 +1980,7 @@ def run_agent_stream(agent_id: str):
 
     `runtime_knowledge_bases` (optional): a list of up to 10 objects,
     ``{id, top_k?, retrieval_method?, similarity_threshold?, filter_metadata?,
-    source_ids?, max_context_tokens?}``. Each entry joins the run's
+    source_ids?, max_context_tokens?, context_mode?}``. Each entry joins the run's
     ``knowledge_search`` tool for THIS request only — nothing is persisted,
     so follow-up messages must re-send it. An entry naming a knowledge base
     that is also attached to the agent overrides that attachment's config
@@ -1987,7 +1989,13 @@ def run_agent_stream(agent_id: str):
     of the known enum values, `similarity_threshold` a number 0-1,
     `filter_metadata` an object, `source_ids` each indexed into THAT entry's
     knowledge base, `max_context_tokens` an int within the same bounds as
-    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting) — and the request 400s
+    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"` or
+    `"image"` — delivers that knowledge base's hits as extracted text or as
+    page images for this run, overriding its stored `retrieval_config`; `"image"`
+    on a knowledge base whose stored mode is text uses the existing image-mode
+    behavior — its stored `image_delivery` or the default, bounded by the token
+    budget — and falls back to text for a knowledge base with no page images;
+    preload `knowledge_bases` entries do not accept it) — and the request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. Combinable
@@ -2018,7 +2026,8 @@ def run_agent_stream(agent_id: str):
     shape_error = session_id_error(session_id)
     if shape_error:
         return jsonify({"error": shape_error}), 400
-    knowledge_bases = data.get("knowledge_bases", [])
+    # The per-run context_mode override is reserved for runtime_knowledge_bases.
+    knowledge_bases = strip_reserved_kb_keys(data.get("knowledge_bases", []))
 
     # Validate mutual exclusivity of context sources
     context_sources = sum(

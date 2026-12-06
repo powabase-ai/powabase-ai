@@ -16,6 +16,8 @@ RUNTIME_KB_MAX_ENTRIES = 10
 
 _VALID_RETRIEVAL_METHODS = {"vector_search", "full_text", "hybrid", "tree_search"}
 
+_VALID_CONTEXT_MODES = ("text", "image")
+
 _ALLOWED_ENTRY_KEYS = {
     "id",
     "top_k",
@@ -24,6 +26,7 @@ _ALLOWED_ENTRY_KEYS = {
     "filter_metadata",
     "source_ids",
     "max_context_tokens",
+    "context_mode",
     "agent_ids",
 }
 
@@ -155,6 +158,14 @@ def validate_runtime_knowledge_bases(
                     f"{_MAX_CONTEXT_TOKENS_MIN:.0f} and {_MAX_CONTEXT_TOKENS_MAX:.0f}: "
                     f"{max_context_tokens!r}"
                 )
+
+        # Overrides the knowledge base's stored retrieval_config.context_mode
+        # for this run only; null means absent (the stored mode applies).
+        context_mode = entry.pop("context_mode", None)
+        if context_mode is not None:
+            if context_mode not in _VALID_CONTEXT_MODES:
+                return [], f"invalid context_mode: {context_mode!r}"
+            entry["context_mode"] = context_mode
 
         source_ids = entry.get("source_ids")
         if source_ids is not None:
