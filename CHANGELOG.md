@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.18.0](https://github.com/powabase-ai/powabase-ai/compare/v0.17.1...v0.18.0) (2026-12-06)
+
+
+### Features
+
+* let a run choose text or image delivery for a runtime knowledge base ([#139](https://github.com/powabase-ai/powabase-ai/issues/139)) ([d544043](https://github.com/powabase-ai/powabase-ai/commit/d54404319ac42563f4e9120ee29095774ade00d5))
+
+
+### Bug Fixes
+
+* **deps:** bump powabase-agentic to 0.9.0 ([#140](https://github.com/powabase-ai/powabase-ai/issues/140)) ([5b52548](https://github.com/powabase-ai/powabase-ai/commit/5b52548b8bb2928950e48d28bef7278dbef283fb))
+
 ## [0.17.1](https://github.com/powabase-ai/powabase-ai/compare/v0.17.0...v0.17.1) (2026-12-05)
 
 
