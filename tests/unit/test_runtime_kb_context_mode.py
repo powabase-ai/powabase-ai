@@ -69,12 +69,16 @@ def _images(context):
     return [b for b in context if b.get("type") == "image_url"]
 
 
-def _runtime(kb, **extra):
-    return {"id": kb, "runtime": True, **extra}
+def _runtime(kb, mode=None):
+    """A config as the runtime-KB tool build emits it."""
+    cfg = {"id": kb, "runtime": True}
+    if mode is not None:
+        cfg[ch.RUNTIME_CONTEXT_MODE_KEY] = mode
+    return cfg
 
 
 def test_image_kb_with_runtime_text_yields_text_only(run):
-    ctx = run([_runtime(KB_IMG, context_mode="text")], {KB_IMG: "image"})
+    ctx = run([_runtime(KB_IMG, "text")], {KB_IMG: "image"})
     assert isinstance(ctx, str) and "text of " + KB_IMG in ctx
 
 
@@ -84,13 +88,13 @@ def test_image_kb_at_runtime_without_the_key_still_yields_images(run):
 
 
 def test_text_kb_with_runtime_image_yields_images(run):
-    ctx = run([_runtime(KB_TXT, context_mode="image")], {KB_TXT: "text"})
+    ctx = run([_runtime(KB_TXT, "image")], {KB_TXT: "text"})
     assert len(_images(ctx)) == 1
 
 
 def test_override_holds_when_the_tool_covers_several_kbs(run):
     stored = {KB_IMG: "image", KB_TXT: "image"}
-    ctx = run([_runtime(KB_IMG, context_mode="text"), _runtime(KB_TXT)], stored)
+    ctx = run([_runtime(KB_IMG, "text"), _runtime(KB_TXT)], stored)
     images = _images(ctx)
     assert len(images) == 1  # only the KB that was not overridden
     assert "text of " + KB_IMG in str(ctx)
@@ -99,10 +103,27 @@ def test_override_holds_when_the_tool_covers_several_kbs(run):
 def test_override_leaves_attached_kbs_alone(run):
     stored = {KB_IMG: "image", KB_TXT: "image"}
     attached = {"id": KB_TXT}  # no "runtime" marker
-    ctx = run([_runtime(KB_IMG, context_mode="text"), attached], stored)
+    ctx = run([_runtime(KB_IMG, "text"), attached], stored)
     assert len(_images(ctx)) == 1
 
 
 def test_a_context_mode_on_a_non_runtime_config_is_ignored(run):
     ctx = run([{"id": KB_IMG, "context_mode": "text"}], {KB_IMG: "image"})
     assert len(_images(ctx)) == 1
+
+
+def test_a_caller_supplied_runtime_marker_does_not_override(run):
+    """A preload entry cannot set the override: only the validator's key counts."""
+    forged = {"id": KB_IMG, "runtime": True, "context_mode": "text"}
+    ctx = run([forged], {KB_IMG: "image"})
+    assert len(_images(ctx)) == 1
+
+
+def test_strip_removes_the_reserved_key_from_caller_input():
+    entries = [{"id": KB_IMG, ch.RUNTIME_CONTEXT_MODE_KEY: "text", "top_k": 3}]
+    assert ch.strip_reserved_kb_keys(entries) == [{"id": KB_IMG, "top_k": 3}]
+    assert ch.RUNTIME_CONTEXT_MODE_KEY in entries[0]  # input is not mutated
+
+
+def test_strip_tolerates_non_dict_entries():
+    assert ch.strip_reserved_kb_keys(["x", {"id": "a"}]) == ["x", {"id": "a"}]

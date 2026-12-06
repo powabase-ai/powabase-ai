@@ -15,6 +15,7 @@ from ..services.context_handler import (
     create_and_execute,
     get_context_handler,
     list_context_handlers,
+    strip_reserved_kb_keys,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ def create_context_handler():
     if not query:
         return jsonify({"error": "query is required"}), 400
 
-    knowledge_bases = data.get("knowledge_bases", [])
+    knowledge_bases = strip_reserved_kb_keys(data.get("knowledge_bases", []))
     if not knowledge_bases:
         return jsonify({"error": "knowledge_bases is required and must not be empty"}), 400
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from agentic.agent.tools import BuiltinTool, CustomTool, KnowledgeSearchTool, ToolDefinition
 
 from ..models.tenant import AgentKnowledgeBase, AgentMcpServer, AgentTool, KnowledgeBase, Tool
-from ..services.context_handler import create_and_execute
+from ..services.context_handler import RUNTIME_CONTEXT_MODE_KEY, create_and_execute
 from ..tools.builtin import BUILTIN_HANDLERS, BUILTIN_TOOL_DEFINITIONS
 from . import agent_sql
 from . import billing_port as billing
@@ -526,9 +526,11 @@ def build_kb_tools_for_agent(
             or get_setting("KB_DEFAULT_TOP_K"),
             "runtime": True,
         }
-        for key in ("similarity_threshold", "filter_metadata", "source_ids", "context_mode"):
+        for key in ("similarity_threshold", "filter_metadata", "source_ids"):
             if entry.get(key) is not None:
                 cfg[key] = entry[key]
+        if entry.get("context_mode") is not None:
+            cfg[RUNTIME_CONTEXT_MODE_KEY] = entry["context_mode"]
         configs_by_id[str(kb.id)] = cfg  # runtime overrides attached
         raw_config_by_id[str(kb.id)] = entry
 

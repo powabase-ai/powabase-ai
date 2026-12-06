@@ -616,6 +616,21 @@ def _load_kb_configs(
     return kb_display, kb_retrieval_configs
 
 
+# Config key carrying a run's per-request context_mode override. Reserved: set
+# only by the runtime-KB tool build, never accepted from caller input.
+RUNTIME_CONTEXT_MODE_KEY = "_runtime_context_mode"
+
+
+def strip_reserved_kb_keys(configs: Any) -> Any:
+    """Return caller-supplied KB configs without internally reserved keys."""
+    if not isinstance(configs, list):
+        return configs
+    return [
+        {k: v for k, v in c.items() if k != RUNTIME_CONTEXT_MODE_KEY} if isinstance(c, dict) else c
+        for c in configs
+    ]
+
+
 def execute_retrieval(
     db_session: Session,
     query: str,
@@ -846,12 +861,13 @@ def execute_retrieval(
     for kb_id in kb_ids:
         ret_cfg = kb_retrieval_configs.get(kb_id, {})
         per_kb_context_mode[kb_id] = ret_cfg.get("context_mode", "text")
-    # A runtime entry's context_mode overrides the stored mode for this run.
-    # Only configs the runtime-KB tool build marked "runtime" are consulted, so
-    # attached and preload knowledge bases keep their stored mode.
+    # A per-run override travels under RUNTIME_CONTEXT_MODE_KEY, which only the
+    # runtime-KB validator and tool build set; the preload path and
+    # POST /context-handlers strip it from caller input, so attached and
+    # preload knowledge bases keep their stored mode.
     for kb_config in knowledge_base_configs:
-        if kb_config.get("runtime") and kb_config.get("context_mode") in ("text", "image"):
-            per_kb_context_mode[kb_config["id"]] = kb_config["context_mode"]
+        if kb_config.get(RUNTIME_CONTEXT_MODE_KEY) in ("text", "image"):
+            per_kb_context_mode[kb_config["id"]] = kb_config[RUNTIME_CONTEXT_MODE_KEY]
 
     logger.info(
         "Context mode per KB: %s",

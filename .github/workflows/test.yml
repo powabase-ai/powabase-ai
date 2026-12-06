@@ -177,6 +177,7 @@ jobs:
             "tests/route/test_agent_streaming.py::TestToolsActAsTheCaller" \
             "tests/route/test_orchestration_streaming.py::TestSubAgentToolsActAsTheCaller" \
             "tests/route/test_agent_streaming.py::TestPausedRunsAreRegisteredUnderTheCaller" \
+            "tests/route/test_agent_streaming.py::TestPreloadKbsCannotSetTheReservedKey" \
             tests/route/test_run_session_bind.py \
             tests/route/test_orchestration_session_access.py \
             tests/test_session_bind_store.py \
