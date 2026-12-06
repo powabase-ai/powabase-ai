@@ -109,6 +109,7 @@ from ..services.run_registry import (
 )
 from ..services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    ProviderKeyMissing,
     resolve_api_key_or_raise_for_drop,
 )
 from ._runtime_kb import validate_runtime_knowledge_bases
@@ -1656,13 +1657,14 @@ def run_agent(agent_id: str):
 
     # Resolve provider API key from DB. The helper self-heals undecryptable
     # rows (issue #246) and raises ProviderKeyDecryptDropped if the model's
-    # provider was just dropped — surface that as an actionable error.
+    # provider was just dropped — surface that as an actionable error. It
+    # raises ProviderKeyMissing for a Berget/Lyceum model with no key at all,
+    # which check_model_available above normally answers first (a key deleted
+    # in between still lands here).
     try:
         provider_api_key = resolve_api_key_or_raise_for_drop(agent_model)
-    except ProviderKeyDecryptDropped as exc:
-        return jsonify(
-            {"error": str(exc), "code": "provider_key_decrypt_failed", "provider": exc.provider}
-        ), 400
+    except (ProviderKeyDecryptDropped, ProviderKeyMissing) as exc:
+        return jsonify({"error": str(exc), "code": exc.code, "provider": exc.provider}), 400
 
     # Agent-level default, overridden by request-level param
     max_context_tokens = data.get(
@@ -2097,13 +2099,14 @@ def run_agent_stream(agent_id: str):
 
     # Resolve provider API key from DB. The helper self-heals undecryptable
     # rows (issue #246) and raises ProviderKeyDecryptDropped if the model's
-    # provider was just dropped — surface that as an actionable error.
+    # provider was just dropped — surface that as an actionable error. It
+    # raises ProviderKeyMissing for a Berget/Lyceum model with no key at all,
+    # which check_model_available above normally answers first (a key deleted
+    # in between still lands here).
     try:
         provider_api_key = resolve_api_key_or_raise_for_drop(agent_model)
-    except ProviderKeyDecryptDropped as exc:
-        return jsonify(
-            {"error": str(exc), "code": "provider_key_decrypt_failed", "provider": exc.provider}
-        ), 400
+    except (ProviderKeyDecryptDropped, ProviderKeyMissing) as exc:
+        return jsonify({"error": str(exc), "code": exc.code, "provider": exc.provider}), 400
 
     # Agent-level default, overridden by request-level param
     max_context_tokens = data.get(

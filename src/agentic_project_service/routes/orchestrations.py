@@ -44,7 +44,7 @@ from ..models.tenant import (
     OrchestrationSessionModel,
 )
 from ..services import billing_port as billing
-from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped
+from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
 from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
@@ -1468,16 +1468,18 @@ def run_orchestration_stream(orch_id: str):
             )
             return
 
-        except ProviderKeyDecryptDropped as e:
+        except (ProviderKeyDecryptDropped, ProviderKeyMissing) as e:
             # Same actionable error contract as routes/agents.py 400 response
             # (issue #246). Run isn't persisted because the typed exception is
             # raised by build_orchestration BEFORE create_orchestration_run,
-            # so run_id is still None.
-            logger.warning("Orchestration aborted: provider key decrypt drop (%s)", e.provider)
+            # so run_id is still None. ProviderKeyMissing: a Berget/Lyceum
+            # model with no key at all (the entry checks normally catch it
+            # first).
+            logger.warning("Orchestration aborted: %s (%s)", e.code, e.provider)
             err_payload = {
                 "event": "error",
                 "error": str(e),
-                "code": "provider_key_decrypt_failed",
+                "code": e.code,
                 "provider": e.provider,
             }
             yield f"data: {json.dumps(err_payload)}\n\n"

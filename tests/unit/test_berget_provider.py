@@ -23,6 +23,7 @@ from agentic_project_service.routes import ai_provider_keys as akeys_route
 from agentic_project_service.services import ai_provider_keys_resolver, llm_availability
 from agentic_project_service.services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    ProviderKeyMissing,
     get_all_user_provider_keys,
     project_has_byok_for_model,
     resolve_api_key_for_model,
@@ -79,8 +80,12 @@ def test_byok_row_wins_over_env_key(monkeypatch):
 
 
 def test_other_providers_keys_are_not_used_for_berget(no_berget_env):
+    """No Berget key: the resolver refuses rather than answer None, which
+    would let litellm send the request with OPENAI_API_KEY."""
     keys = {"openai": "sk-openai", "openrouter": "sk-or"}
-    assert resolve_api_key_for_model(KIMI, keys) is None
+    with pytest.raises(ProviderKeyMissing) as exc_info:
+        resolve_api_key_for_model(KIMI, keys)
+    assert exc_info.value.provider == "berget"
 
 
 def test_dropped_berget_key_raises_actionable_error(no_berget_env):

@@ -23,6 +23,7 @@ from agentic_project_service.routes import ai_provider_keys as akeys_route
 from agentic_project_service.services import ai_provider_keys_resolver, llm_availability
 from agentic_project_service.services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    ProviderKeyMissing,
     get_all_user_provider_keys,
     project_has_byok_for_model,
     resolve_api_key_for_model,
@@ -95,15 +96,24 @@ def test_byok_row_wins_over_env_key(monkeypatch):
 
 
 def test_other_providers_keys_are_not_used_for_lyceum(no_lyceum_env, monkeypatch):
+    """No Lyceum key: the resolver refuses rather than answer None, which
+    would let litellm send the request with OPENAI_API_KEY."""
     monkeypatch.setenv("BERGET_API_KEY", "env-berget-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-platform-openai")
     keys = {"openai": "sk-openai", "openrouter": "sk-or", "berget": "berget-key"}
-    assert resolve_api_key_for_model(KIMI, keys) is None
+    with pytest.raises(ProviderKeyMissing) as exc_info:
+        resolve_api_key_for_model(KIMI, keys)
+    assert exc_info.value.provider == "lyceum"
+    assert exc_info.value.code == "provider_key_missing"
+    assert "Settings → LLM Provider Keys" in str(exc_info.value)
 
 
 def test_lyceum_key_is_not_used_for_other_providers(monkeypatch):
     monkeypatch.setenv("LYCEUM_API_KEY", "env-lyceum-key")
     monkeypatch.delenv("BERGET_API_KEY", raising=False)
-    assert resolve_api_key_for_model("berget/zai-org/GLM-5.3-Flash", {"lyceum": "byok"}) is None
+    with pytest.raises(ProviderKeyMissing) as exc_info:
+        resolve_api_key_for_model("berget/zai-org/GLM-5.3-Flash", {"lyceum": "byok"})
+    assert exc_info.value.provider == "berget"
 
 
 def test_dropped_lyceum_key_raises_actionable_error(no_lyceum_env):
