@@ -19,6 +19,7 @@ from ..models.tenant import (
     OrchestrationRunModel,
     OrchestrationSessionModel,
 )
+from ..services.agent_settings import agent_parallel_tool_calls_kwargs
 from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
     resolve_api_key_or_raise_for_drop_using,
@@ -127,6 +128,7 @@ def build_orchestration(
                     agent_row.model, provider_keys, dropped
                 ),
                 reasoning_effort=(agent_row.settings or {}).get("reasoning_effort"),
+                **agent_parallel_tool_calls_kwargs(agent_row.settings),
             )
             # Load tools for this sub-agent
             agent_tools = load_all_tools_for_agent(

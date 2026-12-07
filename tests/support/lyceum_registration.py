@@ -7,11 +7,16 @@ models with litellm, and exports ``LYCEUM_PROVIDER``,
 ``LYCEUM_API_BASE_DEFAULT``, ``LYCEUM_REASONING_EFFORT_LEVELS``,
 ``LYCEUM_KIMI_REASONING_EFFORT_LEVELS``, ``LYCEUM_MODELS``,
 ``LYCEUM_MODEL_IDS`` and ``LYCEUM_PROVIDER_REGISTERED`` (the model entries are
-registered only when the provider was). ``lyceum`` joins
+registered only when the provider was), and ``PROVIDER_MAX_REQUEST_BYTES``
+(Lyceum: 15 MB, the request body limit its inline image guard keeps to). ``lyceum`` joins
 ``OPENAI_LIKE_PROVIDERS``, so ``agentic.llm.routing.reasoning_call_kwargs``
 adds ``allowed_openai_params=["reasoning_effort"]`` for its reasoning models;
 litellm otherwise silently drops ``reasoning_effort`` for a provider that is
 not in its built-in list.
+
+The same release adds ``Agent(parallel_tool_calls=...)``. That is not
+stood in for: the service passes the argument only for an agent that sets
+it, and its tests check the call with ``Agent`` replaced.
 
 The service relies on all of that and does not do any of it itself. Until
 uv.lock moves to 0.10.0, the installed agentic predates it, so the suite does
@@ -43,6 +48,7 @@ def ensure_lyceum_registered() -> None:
         return
 
     import copy
+    from types import MappingProxyType
 
     import litellm
     from agentic.llm import routing, setup
@@ -121,7 +127,7 @@ def ensure_lyceum_registered() -> None:
     }
     registered = register_provider()
     if registered:
-        # As agentic does (powabase-ai/agentic#57 at 0ca07ee), in one
+        # As agentic does (powabase-ai/agentic#57 at 027922c), in one
         # register_model call: the full entry for a model litellm's map lacks,
         # only the three keys measured against the API for one it has, so
         # GLM-5.3 never reports taking images whatever an entry of litellm's
@@ -144,6 +150,7 @@ def ensure_lyceum_registered() -> None:
     setup.LYCEUM_MODELS = models
     setup.LYCEUM_MODEL_IDS = tuple(models)
     setup.LYCEUM_PROVIDER_REGISTERED = registered
+    setup.PROVIDER_MAX_REQUEST_BYTES = MappingProxyType({"lyceum": 15_000_000})
 
     # routing binds OPENAI_LIKE_PROVIDERS by name at import and reads its own
     # global on every call, so both modules get the widened set.

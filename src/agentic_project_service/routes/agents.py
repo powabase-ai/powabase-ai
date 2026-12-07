@@ -51,6 +51,7 @@ from ..services.run_context import (
     reset_run_id,
     set_run_id,
 )
+from ..services.agent_settings import agent_parallel_tool_calls_kwargs, agent_settings_error
 from ..services.settings_registry import get_setting
 from sqlalchemy.exc import IntegrityError
 
@@ -129,6 +130,13 @@ logger = logging.getLogger(__name__)
 _AGENT_RUN_ESTIMATED_COST = 1_000
 
 agents_bp = Blueprint("agents", __name__, url_prefix="/api/agents")
+
+
+def _final_answer_withheld(events) -> bool:
+    """True if agentic withheld the run's final answer (it carried the model's
+    chat-template control tokens): the streamed buffer holds the text that was
+    withheld, so it must not become the answer."""
+    return any(e.get("type") == "final_answer_withheld" for e in events)
 
 
 def _preresponse_edited(events) -> bool:
@@ -488,6 +496,9 @@ def create_agent():
     data = request.get_json()
     if not data or not data.get("name"):
         return jsonify({"error": "Name is required"}), 400
+    settings_error = agent_settings_error(data.get("settings"))
+    if settings_error:
+        return jsonify({"error": settings_error}), 400
 
     agent_id = str(uuid.uuid4())
 
@@ -571,6 +582,9 @@ def update_agent(agent_id: str):
         updates.append("system_prompt = :system_prompt")
         params["system_prompt"] = data["system_prompt"]
     if "settings" in data:
+        settings_error = agent_settings_error(data["settings"])
+        if settings_error:
+            return jsonify({"error": settings_error}), 400
         updates.append("settings = CAST(:settings AS jsonb)")
         params["settings"] = json.dumps(data["settings"])
 
@@ -1814,6 +1828,7 @@ def run_agent(agent_id: str):
             name=agent_name,
             api_key=provider_api_key,
             reasoning_effort=agent_settings.get("reasoning_effort"),
+            **agent_parallel_tool_calls_kwargs(agent_settings),
         )
 
         # Build messages with history (drops cross-provider reasoning artifacts)
@@ -2350,6 +2365,7 @@ def run_agent_stream(agent_id: str):
                     max_tokens=max_tokens_setting,
                     api_key=provider_api_key,
                     reasoning_effort=agent_settings.get("reasoning_effort"),
+                    **agent_parallel_tool_calls_kwargs(agent_settings),
                 )
 
                 # Build messages with history (drops cross-provider reasoning artifacts;
@@ -2547,6 +2563,16 @@ def run_agent_stream(agent_id: str):
                         run_id,
                     )
                     final_content = output.content
+                if streaming_enabled and _final_answer_withheld(events_for_db):
+                    # Live clients already received the withheld tokens; the
+                    # terminal chunk and the persisted row carry no answer, as
+                    # for an empty one.
+                    logger.warning(
+                        "agentic withheld a STREAMED agent answer (run=%s); live "
+                        "clients saw it before the correction.",
+                        run_id,
+                    )
+                    final_content = output.content or ""
 
                 # M7 observability log — one line per terminal-of-run
                 duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
@@ -2795,6 +2821,7 @@ def run_agent_stream(agent_id: str):
                 name=agent_name,
                 api_key=provider_api_key,
                 reasoning_effort=agent_settings.get("reasoning_effort"),
+                **agent_parallel_tool_calls_kwargs(agent_settings),
             )
 
             # Build messages with history (drops cross-provider reasoning artifacts;
