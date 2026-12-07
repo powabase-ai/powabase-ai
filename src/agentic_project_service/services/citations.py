@@ -52,7 +52,9 @@ def build_citation_instruction() -> str:
         "Each citation should be in its own brackets — use [1][2], not [1, 2]. "
         "If no specific context is referenced, do not include a citation. "
         "In tool results, each citable unit carries its key: a [n] label before the text, "
-        'or a "cite": "[n]" field on a JSON item. Cite that key.'
+        'or a "cite": "[n]" field on a JSON item. Cite that key. '
+        'When naming a page, use its "PDF page" label (the page\'s position in the file); '
+        "a number printed on a scanned page may differ, so cite the PDF page."
     )
 
 

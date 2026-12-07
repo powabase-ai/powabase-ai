@@ -2782,12 +2782,14 @@ def format_items_as_context(
                             else sorted(source_images, key=lambda x: x.get("page", 0))
                         )
 
-                        # Filter to pages not yet seen
-                        new_images = [
+                        # Pages not yet seen, and of those the images that can be
+                        # attached: only these (and their labels) are budgeted.
+                        unseen_images = [
                             img
                             for img in matched_images
                             if (item.source_id, img.get("page")) not in seen_pages
                         ]
+                        new_images = [img for img in unseen_images if img.get("content")]
 
                         if new_images:
                             chunk_ann = _format_chunk_annotation(item)
@@ -2848,7 +2850,7 @@ def format_items_as_context(
 
                             estimated_tokens += item_tokens
                             included_indices.add(orig_idx)
-                        elif matched_images:
+                        elif matched_images and not unseen_images:
                             # All pages already shown — emit annotation only
                             chunk_ann = _format_chunk_annotation(item)
                             label = f"  [{_label(orig_idx)}]"
@@ -2865,7 +2867,8 @@ def format_items_as_context(
                             estimated_tokens += item_tokens
                             included_indices.add(orig_idx)
                         else:
-                            # No matching page images — fall back to text content
+                            # No page image to attach (none matched, or the unseen ones have
+                            # no content) — fall back to text content
                             chunk_ann = _format_chunk_annotation(item)
                             label = f"  [{_label(orig_idx)}]"
                             if chunk_ann:
@@ -2937,12 +2940,14 @@ def format_items_as_context(
                         else sorted(source_images, key=lambda x: x.get("page", 0))
                     )
 
-                    # Filter to pages not yet seen
-                    new_images = [
+                    # Pages not yet seen, and of those the images that can be
+                    # attached: only these (and their labels) are budgeted.
+                    unseen_images = [
                         img
                         for img in matched_images
                         if (item.source_id, img.get("page")) not in seen_pages
                     ]
+                    new_images = [img for img in unseen_images if img.get("content")]
 
                     if new_images:
                         annotation = _format_enrichment_annotation(item)
@@ -2998,7 +3003,7 @@ def format_items_as_context(
 
                         estimated_tokens += item_tokens
                         included_indices.add(i)
-                    elif matched_images:
+                    elif matched_images and not unseen_images:
                         # All pages already shown — annotation only
                         annotation = _format_enrichment_annotation(item)
                         label = f"[{_label(i)}] (Source: {item.source_id})"
@@ -3014,7 +3019,8 @@ def format_items_as_context(
                         estimated_tokens += item_tokens
                         included_indices.add(i)
                     else:
-                        # No matching page images — fall back to text content
+                        # No page image to attach (none matched, or the unseen ones have
+                        # no content) — fall back to text content
                         annotation = _format_enrichment_annotation(item)
                         label = f"[{_label(i)}] (Source: {item.source_id})"
                         if annotation:

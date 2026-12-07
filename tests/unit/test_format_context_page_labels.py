@@ -63,7 +63,7 @@ def _format(items, pages, grouped=True, **kwargs):
     image_map = kwargs.pop("source_image_map", None) or _image_map(pages)
     blocks, diag = format_items_as_context(
         items,
-        max_tokens=64000,
+        max_tokens=kwargs.pop("max_tokens", 64000),
         per_kb_context_mode={KB_ID: "image"},
         source_image_map=image_map,
         group_by_document=grouped,
@@ -197,6 +197,158 @@ class TestMultiPageSection:
 
         assert label_tokens > 0
         assert diag["estimated_tokens_used"] == others + label_tokens + images * TOKENS_PER_IMAGE
+
+    def test_only_images_with_content_count_against_the_budget(self, grouped):
+        # An image with no content is not attached, so neither it nor a label
+        # for it may be charged to the budget.
+        image_map = _image_map([1, 2, 3])
+        image_map[SOURCE_ID][1]["content"] = ""
+
+        blocks, diag = _format([_section([1, 2, 3])], [], grouped, source_image_map=image_map)
+
+        texts = sum(len(b["text"]) // 4 for b in blocks if b["type"] == "text")
+        assert sum(b["type"] == "image_url" for b in blocks) == 2
+        assert diag["estimated_tokens_used"] == texts + 2 * TOKENS_PER_IMAGE
+
+    def test_an_item_whose_images_all_lack_content_falls_back_to_text(self, grouped):
+        image_map = _image_map([1, 2])
+        for img in image_map[SOURCE_ID]:
+            img["content"] = ""
+
+        blocks, diag = _format([_section([1, 2])], [], grouped, source_image_map=image_map)
+
+        assert not any(b["type"] == "image_url" for b in blocks)
+        assert _label_pages(blocks) == []
+        assert any("body of node-1" in b["text"] for b in blocks if b["type"] == "text")
+        assert diag["items_included"] == 1
+
+    def test_fits_without_labels_but_not_with_them_falls_back_to_text(self, grouped):
+        item = _section([1, 2, 3])
+        _, roomy = _format([item], [1, 2, 3], grouped)
+        label_tokens = 3 * (len("PDF page 1:") // 4)
+        # One token short of the labelled cost, but room for it unlabelled.
+        tight = roomy["estimated_tokens_used"] - 1
+        assert roomy["estimated_tokens_used"] - label_tokens <= tight
+
+        blocks, diag = _format([item], [1, 2, 3], grouped, max_tokens=tight)
+
+        assert not any(b["type"] == "image_url" for b in blocks)
+        assert _label_pages(blocks) == []
+        assert not any("PDF page" in b["text"] for b in blocks if b["type"] == "text")
+        assert any("body of node-1" in b["text"] for b in blocks if b["type"] == "text")
+        assert diag["items_included_as_text"] == 1
+
+
+class TestLabelsSurviveImageRefRoundTrip:
+    """Persisted context swaps each image for an ``image_ref`` by block index
+    and swaps it back on read; the labels must stay put, each directly before
+    its image, both for a context handler and for a recorded tool result."""
+
+    PAGES = (264, 265, 266)
+
+    def _blocks(self):
+        image_map = {
+            SOURCE_ID: [
+                {
+                    "page": p,
+                    "content": f"b64-{p}",
+                    "format": "png",
+                    "storage_path": f"bucket/page-{p}.png",
+                }
+                for p in self.PAGES
+            ]
+        }
+        return _format([_section(list(self.PAGES))], [], True, source_image_map=image_map)
+
+    @staticmethod
+    def _assert_labelled(blocks, image_type, page_of):
+        images = [i for i, b in enumerate(blocks) if b.get("type") == image_type]
+        assert len(images) == 3
+        for i, page in zip(images, TestLabelsSurviveImageRefRoundTrip.PAGES, strict=True):
+            assert page_of(blocks[i]) == page
+            assert blocks[i - 1] == {"type": "text", "text": f"PDF page {page}:"}
+        assert _label_pages(blocks) == list(TestLabelsSurviveImageRefRoundTrip.PAGES)
+
+    @staticmethod
+    def _ref_page(block):
+        return int(block["storage_path"].split("-")[1].split(".")[0])
+
+    @staticmethod
+    def _storage():
+        from unittest.mock import MagicMock
+
+        storage = MagicMock()
+        storage.download_from_path.side_effect = lambda path: path.encode()
+        return storage
+
+    @staticmethod
+    def _resolved_page(block):
+        import base64
+
+        payload = block["image_url"]["url"].split(",", 1)[1]
+        path = base64.b64decode(payload).decode()
+        return TestLabelsSurviveImageRefRoundTrip._ref_page({"storage_path": path})
+
+    def test_context_handler_persist_and_read(self):
+        import json
+        from unittest.mock import MagicMock, patch
+
+        from agentic_project_service.services import context_handler
+
+        blocks, diag = self._blocks()
+        db = MagicMock()
+        context_handler.persist_context_handler(
+            db,
+            "delivery terms",
+            [],
+            64000,
+            {
+                "formatted_context": blocks,
+                "retrieved_context": [{"_type": "retrieval_diagnostics", **diag}],
+                "metadata": {},
+                "errors": [],
+                "status": "completed",
+            },
+        )
+
+        stored = json.loads(db.execute.call_args.args[1]["formatted_context"])
+        self._assert_labelled(stored, "image_ref", self._ref_page)
+
+        with patch.object(context_handler, "get_storage", return_value=self._storage()):
+            restored = context_handler._parse_formatted_context(json.dumps(stored))
+        self._assert_labelled(restored, "image_url", self._resolved_page)
+
+    def test_tool_call_result_strip_and_resolve(self):
+        from unittest.mock import MagicMock, patch
+
+        from agentic_project_service.services import context_handler
+
+        blocks, diag = self._blocks()
+        # The search tool prepends one framing block (see tool_registry).
+        result = [{"type": "text", "text": "Retrieved context from knowledge base:"}, *blocks]
+        db = MagicMock()
+        db.execute.return_value.fetchone.return_value = (
+            [{"_type": "retrieval_diagnostics", "image_refs": diag["image_refs"]}],
+        )
+
+        stripped = context_handler.strip_tool_call_images(
+            [{"tool_name": "knowledge_search", "result": result}],
+            [
+                {
+                    "type": "context_handler_created",
+                    "tool_name": "knowledge_search",
+                    "context_handler_id": "h1",
+                }
+            ],
+            db,
+        )
+
+        self._assert_labelled(stripped[0]["result"], "image_ref", self._ref_page)
+        assert not any(b.get("type") == "image_url" for b in stripped[0]["result"])
+
+        with patch.object(context_handler, "get_storage", return_value=self._storage()):
+            resolved = context_handler.resolve_tool_call_image_refs(stripped)
+        self._assert_labelled(resolved[0]["result"], "image_url", self._resolved_page)
 
 
 @pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "flat"])
