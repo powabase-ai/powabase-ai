@@ -20,6 +20,7 @@ from agentic_project_service.routes import agents as agents_route
 from agentic_project_service.services.agent_settings import (
     agent_parallel_tool_calls_kwargs,
     agent_settings_error,
+    parallel_tool_calls_model_error,
 )
 from tests.support.lyceum_registration import installed_agentic_has_lyceum
 
@@ -50,6 +51,46 @@ def test_settings_that_can_be_stored(settings):
 @pytest.mark.parametrize("value", ["false", "true", 0, 1, [], {}])
 def test_parallel_tool_calls_must_be_a_boolean(value):
     assert agent_settings_error({"parallel_tool_calls": value}) == (
+        "settings.parallel_tool_calls must be true, false or null"
+    )
+
+
+# litellm refuses parallel_tool_calls for these (UnsupportedParamsError, no
+# request sent).
+REFUSING_MODELS = ["o3", "o3-mini", "o4-mini", "o3-pro", "openai/o3-mini", "ollama_chat/llama3"]
+TAKING_MODELS = [
+    "gpt-5-mini",
+    "gpt-5.2",
+    "anthropic/claude-sonnet-4-5",
+    "openrouter/moonshotai/kimi-k3",
+    "lyceum/moonshotai/kimi-k3.1-pro",
+    "berget/zai-org/GLM-5.3-Flash",
+]
+
+
+@pytest.mark.parametrize("model", REFUSING_MODELS)
+@pytest.mark.parametrize("value", [True, False])
+def test_the_setting_is_refused_for_a_model_that_does_not_take_it(model, value):
+    error = agent_settings_error({"parallel_tool_calls": value}, model)
+    assert error == (
+        f"settings.parallel_tool_calls is not supported by the model {model}: "
+        "its provider refuses the parameter. Set it to null, or choose another model."
+    )
+
+
+@pytest.mark.parametrize("model", TAKING_MODELS)
+def test_the_setting_is_kept_for_a_model_that_takes_it(model):
+    assert agent_settings_error({"parallel_tool_calls": False}, model) is None
+
+
+@pytest.mark.parametrize("settings", [{}, {"parallel_tool_calls": None}, None])
+def test_no_setting_is_fine_on_any_model(settings):
+    assert agent_settings_error(settings, "o3-mini") is None
+    assert parallel_tool_calls_model_error(settings, "o3-mini") is None
+
+
+def test_the_type_is_checked_before_the_model():
+    assert agent_settings_error({"parallel_tool_calls": "no"}, "o3-mini") == (
         "settings.parallel_tool_calls must be true, false or null"
     )
 
@@ -129,22 +170,125 @@ def test_update_refuses_a_non_boolean():
     db.session.execute.assert_not_called()
 
 
-def test_update_stores_a_boolean():
+def _patch(json_body, stored=("gpt-5-mini", {})):
+    """PATCH with ``db`` replaced: the agent's stored (model, settings) row
+    is ``stored`` (None: no such agent). Returns the response and the mock."""
     with (
         _SERVICE_ROLE,
         patch.object(agents_route, "db") as db,
         patch.object(agents_route, "get_agent", return_value=("{}", 200)),
         _client() as client,
     ):
+        db.session.execute.return_value.fetchone.return_value = stored
         resp = client.patch(
             "/api/agents/00000000-0000-0000-0000-000000000001",
-            json={"settings": {"parallel_tool_calls": False, "max_steps": 6}},
+            json=json_body,
+            headers=_HEADERS,
+        )
+    return resp, db
+
+
+def _update_params(db) -> dict:
+    updates = [c.args[1] for c in db.session.execute.call_args_list if "UPDATE" in str(c.args[0])]
+    assert len(updates) <= 1
+    return updates[0] if updates else {}
+
+
+def test_update_stores_a_boolean():
+    resp, db = _patch({"settings": {"parallel_tool_calls": False, "max_steps": 6}})
+
+    assert resp.status_code == 200
+    assert json.loads(_update_params(db)["settings"]) == {
+        "parallel_tool_calls": False,
+        "max_steps": 6,
+    }
+
+
+@pytest.mark.parametrize("model", REFUSING_MODELS)
+def test_create_refuses_the_setting_for_a_model_that_does_not_take_it(model):
+    with _SERVICE_ROLE, patch.object(agents_route, "db") as db, _client() as client:
+        resp = client.post(
+            "/api/agents",
+            json={"name": "a", "model": model, "settings": {"parallel_tool_calls": False}},
             headers=_HEADERS,
         )
 
+    assert resp.status_code == 400
+    assert resp.get_json()["error"].startswith(
+        f"settings.parallel_tool_calls is not supported by the model {model}"
+    )
+    db.session.execute.assert_not_called()
+
+
+def test_create_checks_the_default_model_when_none_is_given():
+    with (
+        _SERVICE_ROLE,
+        patch.object(agents_route, "db") as db,
+        patch.object(agents_route, "get_setting", return_value="o3-mini"),
+        _client() as client,
+    ):
+        resp = client.post(
+            "/api/agents",
+            json={"name": "a", "settings": {"parallel_tool_calls": True}},
+            headers=_HEADERS,
+        )
+
+    assert resp.status_code == 400
+    assert "o3-mini" in resp.get_json()["error"]
+    db.session.execute.assert_not_called()
+
+
+def test_update_refuses_the_setting_for_the_stored_model():
+    resp, db = _patch({"settings": {"parallel_tool_calls": False}}, stored=("o3", {}))
+
+    assert resp.status_code == 400
+    assert "the model o3:" in resp.get_json()["error"]
+    assert _update_params(db) == {}
+
+
+def test_update_refuses_a_new_model_that_does_not_take_the_stored_setting():
+    """A PATCH that changes only the model is checked against the settings
+    the agent keeps."""
+    resp, db = _patch({"model": "o3-mini"}, stored=("gpt-5-mini", {"parallel_tool_calls": False}))
+
+    assert resp.status_code == 400
+    assert "the model o3-mini:" in resp.get_json()["error"]
+    assert _update_params(db) == {}
+
+
+@pytest.mark.parametrize(
+    "stored_settings", [{"parallel_tool_calls": False}, {}, {"parallel_tool_calls": None}]
+)
+def test_update_to_a_model_that_takes_it_or_without_the_setting_is_stored(stored_settings):
+    resp, db = _patch({"model": "gpt-5-mini"}, stored=("gpt-4o", stored_settings))
     assert resp.status_code == 200
-    params = db.session.execute.call_args.args[1]
-    assert json.loads(params["settings"]) == {"parallel_tool_calls": False, "max_steps": 6}
+    assert _update_params(db)["model"] == "gpt-5-mini"
+
+    resp, db = _patch({"model": "o3-mini"}, stored=("gpt-4o", {"max_steps": 6}))
+    assert resp.status_code == 200
+    assert _update_params(db)["model"] == "o3-mini"
+
+
+def test_update_of_both_checks_the_pair_without_reading_the_row():
+    resp, db = _patch(
+        {"model": "o4-mini", "settings": {"parallel_tool_calls": False}},
+        stored=("gpt-5-mini", {}),
+    )
+    assert resp.status_code == 400
+    db.session.execute.assert_not_called()
+
+    resp, db = _patch(
+        {"model": "gpt-5-mini", "settings": {"parallel_tool_calls": False}},
+        stored=("o3", {}),
+    )
+    assert resp.status_code == 200
+    assert [c for c in db.session.execute.call_args_list if "SELECT" in str(c.args[0])] == []
+
+
+def test_update_of_an_agent_that_does_not_exist_is_not_found():
+    resp, db = _patch({"model": "o3-mini"}, stored=None)
+    assert resp.status_code == 404
+    assert _update_params(db) == {}
 
 
 # ---------------------------------------------------------------------------

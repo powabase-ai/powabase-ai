@@ -1888,3 +1888,68 @@ class TestPreloadKbsCannotSetTheReservedKey:
             )
         assert resp.status_code == 200
         assert seen["configs"] == [{"id": kb_id}]
+
+
+class TestWithheldStreamedAnswer:
+    """agentic withheld the final answer (it held tool-call markup) after
+    some of it was streamed: the terminal chunk, the complete event and the
+    stored run carry no answer, as for an empty one. A streamed answer that
+    was not withheld is stored from the buffer as before."""
+
+    def _run(self, client, app, react_agent_id, auth_headers, monkeypatch, withheld):
+        monkeypatch.setattr(
+            "agentic_project_service.routes.agents.check_model_available", lambda model: None
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        marker = f"withheld-{uuid.uuid4()}"
+
+        def fake_run(messages, *, context=None, tools=None, **kwargs):
+            context.emit_event({"type": "content_delta", "delta": "Let me search. "})
+            if withheld:
+                context.emit_event(
+                    {"type": "final_answer_withheld", "step": 1, "reason": "tool_call_markup"}
+                )
+                return _make_fake_agent_output(None)
+            context.emit_event({"type": "content_delta", "delta": "Found it."})
+            return _make_fake_agent_output("Let me search. Found it.")
+
+        with patch("agentic.agent.agent.Agent.run", side_effect=fake_run):
+            resp = client.post(
+                f"/api/agents/{react_agent_id}/run/stream",
+                json={"message": marker},
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            row = db.session.execute(
+                text(
+                    'SELECT content, status FROM "ai".agent_runs WHERE input_messages::text LIKE :q'
+                ),
+                {"q": f"%{marker}%"},
+            ).fetchone()
+        return events, row
+
+    def test_a_withheld_answer_is_not_stored(
+        self, client, app, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        events, row = self._run(client, app, react_agent_id, auth_headers, monkeypatch, True)
+
+        chunks = [e for e in events if e.get("event") == "chunk"]
+        assert [c["content"] for c in chunks] == [""]
+        complete = [e for e in events if e.get("event") == "complete"]
+        assert complete[0]["content"] == ""
+        assert row is not None
+        assert row[0] == ""
+        assert row[1] == "completed"
+
+    def test_an_answer_not_withheld_is_stored_from_the_buffer(
+        self, client, app, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        events, row = self._run(client, app, react_agent_id, auth_headers, monkeypatch, False)
+
+        complete = [e for e in events if e.get("event") == "complete"]
+        assert complete[0]["content"] == "Let me search. Found it."
+        assert row[0] == "Let me search. Found it."

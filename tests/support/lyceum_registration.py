@@ -14,9 +14,12 @@ adds ``allowed_openai_params=["reasoning_effort"]`` for its reasoning models;
 litellm otherwise silently drops ``reasoning_effort`` for a provider that is
 not in its built-in list.
 
-The same release adds ``Agent(parallel_tool_calls=...)``. That is not
-stood in for: the service passes the argument only for an agent that sets
-it, and its tests check the call with ``Agent`` replaced.
+The same release adds ``Agent(parallel_tool_calls=...)`` and
+``agentic.llm.routing.supports_parallel_tool_calls``, which the service uses
+to refuse the setting for a model that does not take it. The function is
+stood in for (as agentic#57 has it at d6fa78f); ``Agent``'s argument is not:
+the service passes it only for an agent that sets it, and its tests check
+the call with ``Agent`` replaced.
 
 The service relies on all of that and does not do any of it itself. Until
 uv.lock moves to 0.10.0, the installed agentic predates it, so the suite does
@@ -127,21 +130,26 @@ def ensure_lyceum_registered() -> None:
     }
     registered = register_provider()
     if registered:
-        # As agentic does (powabase-ai/agentic#57 at 027922c), in one
-        # register_model call: the full entry for a model litellm's map lacks,
-        # only the three keys measured against the API for one it has, so
-        # GLM-5.3 never reports taking images whatever an entry of litellm's
-        # says. Deep-copied: litellm's model map never shares an object with
-        # LYCEUM_MODELS or with another entry.
+        # As agentic does (powabase-ai/agentic#57 at d6fa78f), in one
+        # register_model call with a complete entry per model: the entry
+        # above, overlaid with litellm's values where its map has the model,
+        # overlaid with the three keys measured against the API, so GLM-5.3
+        # never reports taking images whatever an entry of litellm's says.
+        # Complete, so litellm's replay after a cost-map refresh restores a
+        # full entry. Deep-copied: litellm's model map never shares an object
+        # with LYCEUM_MODELS or with another entry.
         measured_keys = ("max_input_tokens", "reasoning_effort_levels", "supports_vision")
-        litellm.register_model(
-            {
-                model: copy.deepcopy(entry)
-                if model not in litellm.model_cost
-                else {key: copy.deepcopy(entry[key]) for key in measured_keys}
-                for model, entry in models.items()
-            }
-        )
+        payloads = {}
+        for model, entry in models.items():
+            litellm_entry = litellm.model_cost.get(model) or {}
+            payloads[model] = copy.deepcopy(
+                {
+                    **entry,
+                    **{k: v for k, v in litellm_entry.items() if v is not None},
+                    **{key: entry[key] for key in measured_keys},
+                }
+            )
+        litellm.register_model(payloads)
 
     setup.LYCEUM_PROVIDER = "lyceum"
     setup.LYCEUM_API_BASE_DEFAULT = base
@@ -157,3 +165,19 @@ def ensure_lyceum_registered() -> None:
     openai_like = frozenset({*setup.OPENAI_LIKE_PROVIDERS, "lyceum"})
     setup.OPENAI_LIKE_PROVIDERS = openai_like
     routing.OPENAI_LIKE_PROVIDERS = openai_like
+
+    if not hasattr(routing, "supports_parallel_tool_calls"):
+
+        def supports_parallel_tool_calls(model: str) -> bool:
+            # As agentic#57 at d6fa78f: listed by litellm for the model, or
+            # a provider agentic adds to the openai_like registry.
+            provider = model.split("/", 1)[0] if "/" in model else None
+            if provider in routing.OPENAI_LIKE_PROVIDERS:
+                return True
+            try:
+                supported = litellm.get_supported_openai_params(model=model)
+            except Exception:
+                return False
+            return bool(supported) and "parallel_tool_calls" in supported
+
+        routing.supports_parallel_tool_calls = supports_parallel_tool_calls

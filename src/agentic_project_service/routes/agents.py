@@ -51,7 +51,11 @@ from ..services.run_context import (
     reset_run_id,
     set_run_id,
 )
-from ..services.agent_settings import agent_parallel_tool_calls_kwargs, agent_settings_error
+from ..services.agent_settings import (
+    agent_parallel_tool_calls_kwargs,
+    agent_settings_error,
+    parallel_tool_calls_model_error,
+)
 from ..services.settings_registry import get_setting
 from sqlalchemy.exc import IntegrityError
 
@@ -133,9 +137,10 @@ agents_bp = Blueprint("agents", __name__, url_prefix="/api/agents")
 
 
 def _final_answer_withheld(events) -> bool:
-    """True if agentic withheld the run's final answer (it carried the model's
-    chat-template control tokens): the streamed buffer holds the text that was
-    withheld, so it must not become the answer."""
+    """True if agentic withheld the run's final answer (it held tool-call
+    markup, a tool call the model wrote as text; see
+    ``agentic.llm.clean_final_answer``): the streamed buffer holds text from
+    before the markup, which must not become the answer."""
     return any(e.get("type") == "final_answer_withheld" for e in events)
 
 
@@ -496,7 +501,9 @@ def create_agent():
     data = request.get_json()
     if not data or not data.get("name"):
         return jsonify({"error": "Name is required"}), 400
-    settings_error = agent_settings_error(data.get("settings"))
+    settings_error = agent_settings_error(
+        data.get("settings"), data.get("model") or get_setting("AGENT_DEFAULT_MODEL")
+    )
     if settings_error:
         return jsonify({"error": settings_error}), 400
 
@@ -561,6 +568,20 @@ def get_agent(agent_id: str):
     )
 
 
+def _stored_model_and_settings(agent_id: str) -> tuple[Any, Any] | None:
+    """The agent's stored model and settings, or None when there is no such
+    agent."""
+    try:
+        uuid.UUID(agent_id)
+    except ValueError:
+        return None
+    row = db.session.execute(
+        text(f'SELECT model, settings FROM "{AI_SCHEMA}".agents WHERE id = :id'),
+        {"id": agent_id},
+    ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
 @agents_bp.route("/<agent_id>", methods=["PATCH"])
 @require_service_role
 def update_agent(agent_id: str):
@@ -572,6 +593,27 @@ def update_agent(agent_id: str):
     updates = []
     params = {"id": agent_id}
 
+    # A new model or new settings are checked together with the other half as
+    # the agent will have it: a model change alone can make a stored
+    # parallel_tool_calls one the model refuses.
+    if "settings" in data:
+        settings_error = agent_settings_error(data["settings"])
+        if settings_error:
+            return jsonify({"error": settings_error}), 400
+    if "model" in data or agent_parallel_tool_calls_kwargs(data.get("settings")):
+        stored = None
+        if "settings" not in data or "model" not in data:
+            stored = _stored_model_and_settings(agent_id)
+            if stored is None:
+                return jsonify({"error": "Agent not found"}), 404
+        settings = data["settings"] if "settings" in data else stored[1]
+        model = (data["model"] if "model" in data else stored[0]) or get_setting(
+            "AGENT_DEFAULT_MODEL"
+        )
+        settings_error = parallel_tool_calls_model_error(settings, model)
+        if settings_error:
+            return jsonify({"error": settings_error}), 400
+
     if "name" in data:
         updates.append("name = :name")
         params["name"] = data["name"]
@@ -582,9 +624,6 @@ def update_agent(agent_id: str):
         updates.append("system_prompt = :system_prompt")
         params["system_prompt"] = data["system_prompt"]
     if "settings" in data:
-        settings_error = agent_settings_error(data["settings"])
-        if settings_error:
-            return jsonify({"error": settings_error}), 400
         updates.append("settings = CAST(:settings AS jsonb)")
         params["settings"] = json.dumps(data["settings"])
 

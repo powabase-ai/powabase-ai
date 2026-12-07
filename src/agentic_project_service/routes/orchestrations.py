@@ -84,6 +84,15 @@ _ORCHESTRATION_RUN_ESTIMATED_COST = 20_000
 orchestrations_bp = Blueprint("orchestrations", __name__, url_prefix="/api/orchestrations")
 
 
+def _final_answer_withheld(events) -> bool:
+    """True if agentic withheld the final answer of an agent in the run (it
+    held tool-call markup, a tool call the model wrote as text; see
+    ``agentic.llm.clean_final_answer``): the streamed buffer holds text from
+    before the markup, which must not become the answer. As in
+    routes/agents.py."""
+    return any(e.get("type") == "final_answer_withheld" for e in events)
+
+
 def _preresponse_edited(events) -> bool:
     """True if a PreResponse hook modified or blocked the answer for this run."""
     for e in events:
@@ -1382,6 +1391,16 @@ def run_orchestration_stream(orch_id: str):
                     run_id,
                 )
                 final_content = output.content
+            if streaming_enabled and _final_answer_withheld(events_for_db):
+                # Live clients already received the withheld tokens; the
+                # terminal chunk and the persisted row carry no answer, as
+                # for an empty one.
+                logger.warning(
+                    "agentic withheld a STREAMED orchestration answer (run=%s); "
+                    "live clients saw it before the correction.",
+                    run_id,
+                )
+                final_content = output.content or ""
 
             # M7 observability log — one line per terminal-of-run
             duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)

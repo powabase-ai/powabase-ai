@@ -159,6 +159,15 @@ jobs:
       # answers and stores: a hard fail stores nothing, a soft fail stores the
       # row as not validated and says why, a malformed key is refused before
       # any provider is called, and the batch PUT does the same as a POST.
+      #
+      # tests/route/test_agent_settings_routes.py pins that an agent's
+      # parallel_tool_calls is refused for a model that does not take it, on
+      # create and on a PATCH (one that changes only the model is checked
+      # against the stored settings, read by the PATCH's own SELECT). The
+      # withheld-answer classes pin that a streamed answer agentic withheld is
+      # stored as no answer on both run streams, and the provider-key class
+      # that a keyless Berget/Lyceum model ends the orchestration stream with
+      # a typed error event.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -195,6 +204,10 @@ jobs:
             tests/route/test_agent_streaming_citations.py \
             tests/test_stale_runs_store.py \
             tests/test_ai_provider_keys_routes.py \
+            tests/route/test_agent_settings_routes.py \
+            "tests/route/test_agent_streaming.py::TestWithheldStreamedAnswer" \
+            "tests/route/test_orchestration_streaming.py::TestWithheldStreamedAnswer" \
+            "tests/route/test_orchestration_streaming.py::TestProviderKeyMissingOnTheStream" \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"
