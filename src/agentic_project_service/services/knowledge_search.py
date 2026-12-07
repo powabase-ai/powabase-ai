@@ -2438,6 +2438,25 @@ def search_multiple_knowledge_bases(
 
 TOKENS_PER_IMAGE = 1000  # Conservative estimate for image token budget
 
+
+def _page_image_label(page: object) -> str | None:
+    """Text block placed directly before a page image, naming its PDF page.
+
+    ``page`` is the image derivative's 1-based PDF page: the numbering of the
+    item header's ``Pages:`` range and of ``meta.pages`` in the citation
+    registry. Without it the only per-page number the model can see is the one
+    printed on the scanned page, which often differs from the PDF page index.
+    About 3-4 tokens per page.
+    """
+    if page is None:
+        return None
+    return f"PDF page {page}:"
+
+
+def _page_label_tokens(images: list[dict]) -> int:
+    return sum(len(_page_image_label(img.get("page")) or "") // 4 for img in images)
+
+
 # In image mode, a hit whose page images do not fit the context budget is
 # included as its extracted text instead, drawing on a second budget. That
 # budget is spent ON TOP OF the context budget, not inside it, and is capped at
@@ -2624,6 +2643,10 @@ def format_items_as_context(
 
     When all items use text mode, returns a plain string (backward-compatible).
     When any item uses image mode, returns a list of multimodal content blocks.
+    Each page image is directly preceded by a ``PDF page <n>:`` text block
+    (``_page_image_label``), so a page can be cited by its PDF page rather
+    than by a number printed on the scan. Text output carries no per-page
+    labels: an item's text is one string with no stored page offsets.
 
     No hit is dropped silently. In image mode, one whose page images do not
     fit ``max_tokens`` is included as its extracted text, under the same
@@ -2771,7 +2794,11 @@ def format_items_as_context(
                             label = f"  [{_label(orig_idx)}]"
                             if chunk_ann:
                                 label += f" [{chunk_ann}]"
-                            item_tokens = len(label) // 4 + len(new_images) * TOKENS_PER_IMAGE
+                            item_tokens = (
+                                len(label) // 4
+                                + len(new_images) * TOKENS_PER_IMAGE
+                                + _page_label_tokens(new_images)
+                            )
                             if not _fits(item_tokens):
                                 if not (item.text or "").strip():
                                     # No extracted text to fall back to: omitted.
@@ -2805,6 +2832,9 @@ def format_items_as_context(
                                         "type": "image_url",
                                         "image_url": {"url": img_content},
                                     }
+                                page_label = _page_image_label(img.get("page"))
+                                if page_label:
+                                    content_blocks.append({"type": "text", "text": page_label})
                                 content_blocks.append(block)
                                 if img_storage_path:
                                     image_refs.append(
@@ -2919,7 +2949,11 @@ def format_items_as_context(
                         label = f"[{_label(i)}] (Source: {item.source_id})"
                         if annotation:
                             label += f" [{annotation}]"
-                        item_tokens = len(label) // 4 + len(new_images) * TOKENS_PER_IMAGE
+                        item_tokens = (
+                            len(label) // 4
+                            + len(new_images) * TOKENS_PER_IMAGE
+                            + _page_label_tokens(new_images)
+                        )
                         if not _fits(item_tokens):
                             if not (item.text or "").strip():
                                 # No extracted text to fall back to: omitted.
@@ -2948,6 +2982,9 @@ def format_items_as_context(
                                     "type": "image_url",
                                     "image_url": {"url": img_content},
                                 }
+                            page_label = _page_image_label(img.get("page"))
+                            if page_label:
+                                content_blocks.append({"type": "text", "text": page_label})
                             content_blocks.append(block)
                             if img_storage_path:
                                 image_refs.append(
