@@ -1960,18 +1960,10 @@ class TestToolLessStreamedAnswerIsCleaned:
     """An agent without tools streams through ``Agent.stream()``, with the
     real agentic and the model's stream stubbed at litellm.
 
-    agentic applies its answer rule (``clean_final_answer``: a trailing
-    end-of-turn token is stripped, tool-call markup is never shown) on the
-    ReAct loop from 0.10.0 (powabase-ai/agentic#57), and is to apply it in
-    ``Agent.stream()`` in the same release. Once that release is installed
-    this checks the cleaned answer everywhere it appears, and fails if the
-    release shipped without it.
-
-    Before it, the answer is streamed and stored as the model wrote it, and
-    this checks that the gap is still there: it fails the moment an
-    unreleased agentic closes it, as a strict xfail would (the CI tiers
-    refuse any xfailed or xpassed test, so the marker cannot be used). Then
-    the release gate is all that is left to move."""
+    agentic (0.10.0 on) applies its answer rule (``clean_final_answer``: a
+    trailing end-of-turn token is stripped, tool-call markup is never shown)
+    in ``Agent.stream()`` too, so the deltas, the terminal chunk and the
+    stored run all carry the cleaned answer."""
 
     END_OF_TURN = ["Hello ", "world.<|im", "_end|>"]
     MARKUP = (
@@ -2027,26 +2019,15 @@ class TestToolLessStreamedAnswerIsCleaned:
     def test_a_trailing_end_of_turn_token_is_stripped(
         self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
     ):
-        from tests.support.lyceum_registration import installed_agentic_has_lyceum
-
         shown, chunks, stored = self._run(
             client, app, chat_agent_id, auth_headers, monkeypatch, self.END_OF_TURN
         )
 
-        if installed_agentic_has_lyceum():
-            assert (shown, chunks, stored) == ("Hello world.", ["Hello world."], "Hello world.")
-        else:
-            raw = "Hello world.<|im_end|>"
-            assert (shown, chunks, stored) == (raw, [raw], raw), (
-                "agentic now cleans the answer of an agent without tools: "
-                "this test's gap branch is obsolete"
-            )
+        assert (shown, chunks, stored) == ("Hello world.", ["Hello world."], "Hello world.")
 
     def test_tool_call_markup_is_never_shown_or_stored(
         self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
     ):
-        from tests.support.lyceum_registration import installed_agentic_has_lyceum
-
         shown, chunks, stored = self._run(
             client,
             app,
@@ -2057,10 +2038,4 @@ class TestToolLessStreamedAnswerIsCleaned:
         )
 
         leaked = ["<|tool_call" in text_ for text_ in (shown, *chunks, stored or "")]
-        if installed_agentic_has_lyceum():
-            assert not any(leaked)
-        else:
-            assert all(leaked), (
-                "agentic now holds tool-call markup back for an agent without "
-                "tools: this test's gap branch is obsolete"
-            )
+        assert not any(leaked)

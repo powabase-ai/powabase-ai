@@ -770,17 +770,3 @@ def test_query_enrichment_forwards_reasoning_effort_for_lyceum(monkeypatch):
     assert captured["api_key"] == "lyceum-key"
     assert captured["reasoning_effort"] == "high"
     assert captured["allowed_openai_params"] == ["reasoning_effort"]
-
-
-def test_the_stand_in_is_deleted_once_agentic_ships_lyceum():
-    """tests/support/lyceum_registration.py stands in for agentic 0.10.0 and
-    does nothing once that release is installed, so nothing else would notice
-    it outliving the re-lock."""
-    from tests.support import lyceum_registration
-
-    if lyceum_registration.installed_agentic_has_lyceum():
-        pytest.fail(
-            "The installed powabase-agentic registers Lyceum itself: delete "
-            "tests/support/lyceum_registration.py, its call in tests/conftest.py "
-            "and this test."
-        )

@@ -23,7 +23,6 @@ from agentic_project_service.services.agent_settings import (
     agent_settings_error,
     parallel_tool_calls_model_error,
 )
-from tests.support.lyceum_registration import installed_agentic_has_lyceum
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "agentic_project_service"
 
@@ -442,10 +441,8 @@ def test_agentic_takes_the_argument_once_it_ships_lyceum():
     so an agent without the setting runs as before on either release."""
     from agentic import Agent
 
-    takes_it = "parallel_tool_calls" in inspect.signature(Agent.__init__).parameters
-    assert takes_it == installed_agentic_has_lyceum()
-    if takes_it:
-        assert Agent(model="gpt-4o-mini", parallel_tool_calls=False).parallel_tool_calls is False
+    assert "parallel_tool_calls" in inspect.signature(Agent.__init__).parameters
+    assert Agent(model="gpt-4o-mini", parallel_tool_calls=False).parallel_tool_calls is False
     assert agent_parallel_tool_calls_kwargs({}) == {}
 
 

@@ -58,15 +58,6 @@ from tests._db_safety import assert_safe_test_database  # noqa: E402
 
 assert_safe_test_database(os.environ["DATABASE_URL"])
 
-# The installed powabase-agentic may predate 0.10.0, the release that adds the
-# Lyceum provider; stand in for it until the lock moves past it (a no-op once
-# it has — see the module docstring). Before any service import, because
-# services bind agentic's names (LYCEUM_MODEL_IDS, LYCEUM_MODELS) at import
-# time.
-from tests.support.lyceum_registration import ensure_lyceum_registered  # noqa: E402
-
-ensure_lyceum_registered()
-
 import uuid  # noqa: E402
 
 import pytest  # noqa: E402
@@ -77,7 +68,6 @@ from agentic_project_service.main import create_app  # noqa: E402
 from agentic_project_service.services import billing_port  # noqa: E402
 from tests.support.billing import RecordingBillingAdapter  # noqa: E402
 from tests.support.citation_schema import ensure_citation_schema  # noqa: E402
-
 
 # ---------------------------------------------------------------------------
 # Core fixtures
