@@ -170,14 +170,24 @@ def ensure_lyceum_registered() -> None:
 
         def supports_parallel_tool_calls(model: str) -> bool:
             # As agentic#57 at d6fa78f: listed by litellm for the model, or
-            # a provider agentic adds to the openai_like registry.
+            # a provider agentic adds to the openai_like registry. litellm's
+            # "Provider List" banner for an unknown model is silenced, as
+            # agentic's _quiet_litellm does (a plain save and restore: the
+            # tests never probe from two threads at once). A model that is
+            # not a string is not one litellm can resolve.
+            if not isinstance(model, str):
+                return False
             provider = model.split("/", 1)[0] if "/" in model else None
             if provider in routing.OPENAI_LIKE_PROVIDERS:
                 return True
+            previous = litellm.suppress_debug_info
+            litellm.suppress_debug_info = True
             try:
                 supported = litellm.get_supported_openai_params(model=model)
             except Exception:
                 return False
+            finally:
+                litellm.suppress_debug_info = previous
             return bool(supported) and "parallel_tool_calls" in supported
 
         routing.supports_parallel_tool_calls = supports_parallel_tool_calls

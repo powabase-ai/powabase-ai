@@ -3,8 +3,9 @@
 Covers β buffer + persistence filter + complete-event content + failure-path
 events persistence in ``agents.py:run_agent_stream`` — specifically the
 ReAct streaming branch (``if tools:``). The chat-style branch (no tools,
-calls ``Agent.stream()``) is exercised only by the regression test that
-verifies it remains unchanged (no content_delta emission).
+calls ``Agent.stream()``) is exercised by the classes that patch
+``Agent.stream`` and by ``TestToolLessStreamedAnswerIsCleaned``, which runs
+the real ``Agent.stream()`` on a stream stubbed at litellm.
 
 Tests patch ``agentic.agent.agent.Agent.run`` to drive the route's worker
 thread without touching a real LLM. The patched function emits events via
@@ -1953,3 +1954,113 @@ class TestWithheldStreamedAnswer:
         complete = [e for e in events if e.get("event") == "complete"]
         assert complete[0]["content"] == "Let me search. Found it."
         assert row[0] == "Let me search. Found it."
+
+
+class TestToolLessStreamedAnswerIsCleaned:
+    """An agent without tools streams through ``Agent.stream()``, with the
+    real agentic and the model's stream stubbed at litellm.
+
+    agentic applies its answer rule (``clean_final_answer``: a trailing
+    end-of-turn token is stripped, tool-call markup is never shown) on the
+    ReAct loop from 0.10.0 (powabase-ai/agentic#57), and is to apply it in
+    ``Agent.stream()`` in the same release. Once that release is installed
+    this checks the cleaned answer everywhere it appears, and fails if the
+    release shipped without it.
+
+    Before it, the answer is streamed and stored as the model wrote it, and
+    this checks that the gap is still there: it fails the moment an
+    unreleased agentic closes it, as a strict xfail would (the CI tiers
+    refuse any xfailed or xpassed test, so the marker cannot be used). Then
+    the release gate is all that is left to move."""
+
+    END_OF_TURN = ["Hello ", "world.<|im", "_end|>"]
+    MARKUP = (
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"
+        '<|tool_call_argument_begin|>{"q": "invented"}<|tool_call_end|>'
+    )
+
+    @staticmethod
+    def _stream(deltas):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        def chunks():
+            for d in deltas:
+                yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=d))])
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content=None), finish_reason="stop")]
+            )
+
+        return chunks()
+
+    def _run(self, client, app, chat_agent_id, auth_headers, monkeypatch, deltas):
+        import litellm
+
+        monkeypatch.setattr(
+            "agentic_project_service.routes.agents.check_model_available", lambda model: None
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        monkeypatch.setattr(litellm, "completion", lambda **kwargs: self._stream(deltas))
+        marker = f"tool-less-{uuid.uuid4()}"
+
+        resp = client.post(
+            f"/api/agents/{chat_agent_id}/run/stream",
+            json={"message": marker},
+            headers=auth_headers,
+            buffered=True,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            row = db.session.execute(
+                text(
+                    'SELECT content, status FROM "ai".agent_runs WHERE input_messages::text LIKE :q'
+                ),
+                {"q": f"%{marker}%"},
+            ).fetchone()
+        assert row is not None
+        assert row[1] == "completed"
+        shown = "".join(e["delta"] for e in events if e.get("event") == "content_delta")
+        chunks = [e["content"] for e in events if e.get("event") == "chunk"]
+        return shown, chunks, row[0]
+
+    def test_a_trailing_end_of_turn_token_is_stripped(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        from tests.support.lyceum_registration import installed_agentic_has_lyceum
+
+        shown, chunks, stored = self._run(
+            client, app, chat_agent_id, auth_headers, monkeypatch, self.END_OF_TURN
+        )
+
+        if installed_agentic_has_lyceum():
+            assert (shown, chunks, stored) == ("Hello world.", ["Hello world."], "Hello world.")
+        else:
+            raw = "Hello world.<|im_end|>"
+            assert (shown, chunks, stored) == (raw, [raw], raw), (
+                "agentic now cleans the answer of an agent without tools: "
+                "this test's gap branch is obsolete"
+            )
+
+    def test_tool_call_markup_is_never_shown_or_stored(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        from tests.support.lyceum_registration import installed_agentic_has_lyceum
+
+        shown, chunks, stored = self._run(
+            client,
+            app,
+            chat_agent_id,
+            auth_headers,
+            monkeypatch,
+            ["Let me look. ", self.MARKUP[:30], self.MARKUP[30:]],
+        )
+
+        leaked = ["<|tool_call" in text_ for text_ in (shown, *chunks, stored or "")]
+        if installed_agentic_has_lyceum():
+            assert not any(leaked)
+        else:
+            assert all(leaked), (
+                "agentic now holds tool-call markup back for an agent without "
+                "tools: this test's gap branch is obsolete"
+            )

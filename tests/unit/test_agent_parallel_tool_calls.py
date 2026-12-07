@@ -18,6 +18,7 @@ from flask import Flask
 
 from agentic_project_service.routes import agents as agents_route
 from agentic_project_service.services.agent_settings import (
+    agent_model_error,
     agent_parallel_tool_calls_kwargs,
     agent_settings_error,
     parallel_tool_calls_model_error,
@@ -87,6 +88,59 @@ def test_the_setting_is_kept_for_a_model_that_takes_it(model):
 def test_no_setting_is_fine_on_any_model(settings):
     assert agent_settings_error(settings, "o3-mini") is None
     assert parallel_tool_calls_model_error(settings, "o3-mini") is None
+
+
+# litellm cannot resolve these, so whether they take the parameter is unknown:
+# the error says the model is unknown instead of blaming its provider.
+UNKNOWN_MODELS = ["not-a-model", "google/gemini-2.5-flash", "LYCEUM/z-ai/glm-5.3"]
+
+
+@pytest.mark.parametrize("model", UNKNOWN_MODELS)
+def test_the_setting_on_an_unknown_model_says_the_model_is_unknown(model):
+    assert agent_settings_error({"parallel_tool_calls": False}, model) == (
+        f"settings.parallel_tool_calls cannot be checked for the model {model}: "
+        "the model is unknown. Set it to null, or choose another model."
+    )
+
+
+@pytest.mark.parametrize("model", [123, True, 1.5, ["gpt-5-mini"], {"id": "gpt-5-mini"}])
+def test_a_model_that_is_not_a_string_does_not_take_it(model):
+    from agentic.llm.routing import supports_parallel_tool_calls
+
+    assert supports_parallel_tool_calls(model) is False
+
+
+def test_an_unknown_model_prints_no_provider_banner(monkeypatch, capsys):
+    """litellm prints a "Provider List" banner for a model it cannot resolve
+    unless suppress_debug_info is set; checking a setting is not an error,
+    and the flag is restored afterwards."""
+    import litellm
+    from agentic.llm.routing import supports_parallel_tool_calls
+
+    monkeypatch.setattr(litellm, "suppress_debug_info", False)
+
+    assert supports_parallel_tool_calls("not-a-model") is False
+    assert agent_settings_error({"parallel_tool_calls": False}, "not-a-model") is not None
+
+    out = capsys.readouterr()
+    assert "Provider List" not in out.out + out.err
+    assert litellm.suppress_debug_info is False
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ({}, None),
+        ({"model": None}, None),
+        ({"model": "gpt-5-mini"}, None),
+        ({"model": ""}, None),
+        ({"model": 123}, "model must be a string"),
+        ({"model": True}, "model must be a string"),
+        ({"model": ["gpt-5-mini"]}, "model must be a string"),
+    ],
+)
+def test_agent_model_error(body, error):
+    assert agent_model_error(body) == error
 
 
 def test_the_type_is_checked_before_the_model():
@@ -189,7 +243,11 @@ def _patch(json_body, stored=("gpt-5-mini", {})):
 
 
 def _update_params(db) -> dict:
-    updates = [c.args[1] for c in db.session.execute.call_args_list if "UPDATE" in str(c.args[0])]
+    updates = [
+        c.args[1]
+        for c in db.session.execute.call_args_list
+        if str(c.args[0]).lstrip().startswith("UPDATE")
+    ]
     assert len(updates) <= 1
     return updates[0] if updates else {}
 
@@ -283,6 +341,49 @@ def test_update_of_both_checks_the_pair_without_reading_the_row():
     )
     assert resp.status_code == 200
     assert [c for c in db.session.execute.call_args_list if "SELECT" in str(c.args[0])] == []
+
+
+@pytest.mark.parametrize("model", [123, True, {"id": "gpt-5-mini"}])
+@pytest.mark.parametrize("settings", [None, {"parallel_tool_calls": False}])
+def test_create_refuses_a_model_that_is_not_a_string(model, settings):
+    body = {"name": "a", "model": model}
+    if settings is not None:
+        body["settings"] = settings
+    with _SERVICE_ROLE, patch.object(agents_route, "db") as db, _client() as client:
+        resp = client.post("/api/agents", json=body, headers=_HEADERS)
+
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "model must be a string"}
+    db.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("model", [123, True])
+@pytest.mark.parametrize("stored_settings", [{"parallel_tool_calls": False}, {}])
+def test_update_refuses_a_model_that_is_not_a_string(model, stored_settings):
+    resp, db = _patch({"model": model}, stored=("gpt-5-mini", stored_settings))
+
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "model must be a string"}
+    db.session.execute.assert_not_called()
+
+
+def test_update_reads_the_stored_row_under_a_lock():
+    """The stored half is read FOR UPDATE, so two PATCHes changing the model
+    and the setting cannot both pass against the old row (the race itself is
+    run against Postgres in tests/route/test_agent_settings_routes.py)."""
+    resp, db = _patch({"model": "gpt-5-mini"}, stored=("gpt-4o", {"parallel_tool_calls": False}))
+
+    assert resp.status_code == 200
+    selects = [str(c.args[0]) for c in db.session.execute.call_args_list]
+    assert selects[0].rstrip().endswith("FOR UPDATE")
+
+
+def test_a_refused_update_releases_the_lock():
+    resp, db = _patch({"model": "o3"}, stored=("gpt-5-mini", {"parallel_tool_calls": False}))
+
+    assert resp.status_code == 400
+    db.session.rollback.assert_called_once_with()
+    db.session.commit.assert_not_called()
 
 
 def test_update_of_an_agent_that_does_not_exist_is_not_found():

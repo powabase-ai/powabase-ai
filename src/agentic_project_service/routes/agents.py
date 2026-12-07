@@ -52,6 +52,7 @@ from ..services.run_context import (
     set_run_id,
 )
 from ..services.agent_settings import (
+    agent_model_error,
     agent_parallel_tool_calls_kwargs,
     agent_settings_error,
     parallel_tool_calls_model_error,
@@ -501,6 +502,9 @@ def create_agent():
     data = request.get_json()
     if not data or not data.get("name"):
         return jsonify({"error": "Name is required"}), 400
+    model_error = agent_model_error(data)
+    if model_error:
+        return jsonify({"error": model_error}), 400
     settings_error = agent_settings_error(
         data.get("settings"), data.get("model") or get_setting("AGENT_DEFAULT_MODEL")
     )
@@ -570,13 +574,18 @@ def get_agent(agent_id: str):
 
 def _stored_model_and_settings(agent_id: str) -> tuple[Any, Any] | None:
     """The agent's stored model and settings, or None when there is no such
-    agent."""
+    agent.
+
+    The row stays locked until the caller's transaction ends, so a
+    concurrent PATCH that changes the other half waits and is checked against
+    this one's result: without the lock, one PATCH changing the model and one
+    changing parallel_tool_calls could each pass against the old row."""
     try:
         uuid.UUID(agent_id)
     except ValueError:
         return None
     row = db.session.execute(
-        text(f'SELECT model, settings FROM "{AI_SCHEMA}".agents WHERE id = :id'),
+        text(f'SELECT model, settings FROM "{AI_SCHEMA}".agents WHERE id = :id FOR UPDATE'),
         {"id": agent_id},
     ).fetchone()
     return (row[0], row[1]) if row else None
@@ -593,9 +602,15 @@ def update_agent(agent_id: str):
     updates = []
     params = {"id": agent_id}
 
+    model_error = agent_model_error(data)
+    if model_error:
+        return jsonify({"error": model_error}), 400
+
     # A new model or new settings are checked together with the other half as
     # the agent will have it: a model change alone can make a stored
-    # parallel_tool_calls one the model refuses.
+    # parallel_tool_calls one the model refuses. The stored half is read
+    # under a row lock, which the UPDATE below commits (or a refusal rolls
+    # back).
     if "settings" in data:
         settings_error = agent_settings_error(data["settings"])
         if settings_error:
@@ -612,6 +627,7 @@ def update_agent(agent_id: str):
         )
         settings_error = parallel_tool_calls_model_error(settings, model)
         if settings_error:
+            db.session.rollback()
             return jsonify({"error": settings_error}), 400
 
     if "name" in data:

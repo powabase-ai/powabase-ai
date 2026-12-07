@@ -163,11 +163,16 @@ jobs:
       # tests/route/test_agent_settings_routes.py pins that an agent's
       # parallel_tool_calls is refused for a model that does not take it, on
       # create and on a PATCH (one that changes only the model is checked
-      # against the stored settings, read by the PATCH's own SELECT). The
+      # against the stored settings, read by the PATCH's own SELECT ... FOR
+      # UPDATE, so two racing PATCHes cannot both pass), and that a model
+      # that is not a string is refused. The
       # withheld-answer classes pin that a streamed answer agentic withheld is
       # stored as no answer on both run streams, and the provider-key class
       # that a keyless Berget/Lyceum model ends the orchestration stream with
-      # a typed error event.
+      # a typed error event. TestToolLessStreamedAnswerIsCleaned pins what an
+      # agent without tools shows and stores for an answer agentic's answer
+      # rule cleans: as written before the agentic release that applies the
+      # rule in Agent.stream(), cleaned from it on.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -208,6 +213,7 @@ jobs:
             "tests/route/test_agent_streaming.py::TestWithheldStreamedAnswer" \
             "tests/route/test_orchestration_streaming.py::TestWithheldStreamedAnswer" \
             "tests/route/test_orchestration_streaming.py::TestProviderKeyMissingOnTheStream" \
+            "tests/route/test_agent_streaming.py::TestToolLessStreamedAnswerIsCleaned" \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"
