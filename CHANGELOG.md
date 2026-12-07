@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/powabase-ai/powabase-ai/compare/v0.18.0...v0.19.0) (2026-12-07)
+
+
+### Features
+
+* add Lyceum as an LLM provider ([#142](https://github.com/powabase-ai/powabase-ai/issues/142)) ([d3ea42d](https://github.com/powabase-ai/powabase-ai/commit/d3ea42d3f794d4b214443878adbc286a0e34e21a))
+
 ## [0.18.0](https://github.com/powabase-ai/powabase-ai/compare/v0.17.1...v0.18.0) (2026-12-06)
 
 
