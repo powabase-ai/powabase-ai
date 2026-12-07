@@ -44,7 +44,7 @@ from ..models.tenant import (
     OrchestrationSessionModel,
 )
 from ..services import billing_port as billing
-from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped
+from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
 from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
@@ -82,6 +82,15 @@ logger = logging.getLogger(__name__)
 _ORCHESTRATION_RUN_ESTIMATED_COST = 20_000
 
 orchestrations_bp = Blueprint("orchestrations", __name__, url_prefix="/api/orchestrations")
+
+
+def _final_answer_withheld(events) -> bool:
+    """True if agentic withheld the final answer of an agent in the run (it
+    held tool-call markup, a tool call the model wrote as text; see
+    ``agentic.llm.clean_final_answer``): the streamed buffer holds text from
+    before the markup, which must not become the answer. As in
+    routes/agents.py."""
+    return any(e.get("type") == "final_answer_withheld" for e in events)
 
 
 def _preresponse_edited(events) -> bool:
@@ -1382,6 +1391,16 @@ def run_orchestration_stream(orch_id: str):
                     run_id,
                 )
                 final_content = output.content
+            if streaming_enabled and _final_answer_withheld(events_for_db):
+                # Live clients already received the withheld tokens; the
+                # terminal chunk and the persisted row carry no answer, as
+                # for an empty one.
+                logger.warning(
+                    "agentic withheld a STREAMED orchestration answer (run=%s); "
+                    "live clients saw it before the correction.",
+                    run_id,
+                )
+                final_content = output.content or ""
 
             # M7 observability log — one line per terminal-of-run
             duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
@@ -1468,16 +1487,18 @@ def run_orchestration_stream(orch_id: str):
             )
             return
 
-        except ProviderKeyDecryptDropped as e:
+        except (ProviderKeyDecryptDropped, ProviderKeyMissing) as e:
             # Same actionable error contract as routes/agents.py 400 response
             # (issue #246). Run isn't persisted because the typed exception is
             # raised by build_orchestration BEFORE create_orchestration_run,
-            # so run_id is still None.
-            logger.warning("Orchestration aborted: provider key decrypt drop (%s)", e.provider)
+            # so run_id is still None. ProviderKeyMissing: a Berget/Lyceum
+            # model with no key at all (the entry checks normally catch it
+            # first).
+            logger.warning("Orchestration aborted: %s (%s)", e.code, e.provider)
             err_payload = {
                 "event": "error",
                 "error": str(e),
-                "code": "provider_key_decrypt_failed",
+                "code": e.code,
                 "provider": e.provider,
             }
             yield f"data: {json.dumps(err_payload)}\n\n"

@@ -28,6 +28,11 @@ _PROVIDER_ENV = {
     # BERGET_API_BASE), so get_llm_provider("berget/<org>/<model>") returns
     # "berget" — the same name the BYOK row is stored under, so no alias.
     "berget": "BERGET_API_KEY",
+    # Lyceum (OpenAI-compatible), registered by powabase-agentic the same way
+    # (base https://api.lyceum.technology/openai/v1, overridable via
+    # LYCEUM_API_BASE): get_llm_provider("lyceum/<org>/<model>") returns
+    # "lyceum", the name the BYOK row is stored under, so no alias either.
+    "lyceum": "LYCEUM_API_KEY",
 }
 
 # Some providers' BYOK row uses a different name than litellm's provider
@@ -42,6 +47,24 @@ _BYOK_PROVIDER_ALIAS = {
     "gemini": "google",
     "vertex_ai": "google",
 }
+
+# Providers powabase-agentic registers in litellm's openai_like registry. With
+# no api_key and no provider env var, litellm sends such a provider's request
+# with OPENAI_API_KEY, i.e. the platform's OpenAI key goes to the provider's
+# endpoint. So the resolver refuses to answer None for them (see
+# ProviderKeyMissing). agentic's own OPENAI_LIKE_PROVIDERS is read as well, so
+# a provider it adds later is covered without a change here.
+_OPENAI_LIKE_PROVIDERS = frozenset({"berget", "lyceum"})
+
+
+def _is_openai_like(provider: str) -> bool:
+    if provider in _OPENAI_LIKE_PROVIDERS:
+        return True
+    try:
+        from agentic.llm import setup as agentic_setup
+    except ImportError:
+        return False
+    return provider in getattr(agentic_setup, "OPENAI_LIKE_PROVIDERS", ())
 
 
 def get_all_user_provider_keys() -> dict[str, str]:
@@ -157,16 +180,22 @@ def resolve_api_key_for_model(model: str, provider_keys: dict[str, str]) -> str 
     """Resolve the API key for an LLM model. Used at LiteLLM call time.
 
     Looks up `provider_keys` first; falls back to pod env var (operator default).
-    Returns None if neither has a key — LiteLLM will surface the error.
+    Returns None if neither has a key and the provider is one litellm knows
+    itself — LiteLLM will surface the error. For an openai_like provider
+    (Berget, Lyceum) it raises :class:`ProviderKeyMissing` instead, because
+    litellm would send that request with OPENAI_API_KEY.
     """
     try:
         _, provider, _, _ = litellm.get_llm_provider(model)
     except Exception:
         return None
     byok_key = _BYOK_PROVIDER_ALIAS.get(provider, provider)
-    return (
+    api_key = (
         provider_keys.get(byok_key) or os.environ.get(_PROVIDER_ENV.get(provider, ""), "") or None
     )
+    if api_key is None and _is_openai_like(provider):
+        raise ProviderKeyMissing(provider, model)
+    return api_key
 
 
 def project_has_byok_for_model(model: str) -> bool:
@@ -193,6 +222,29 @@ def project_has_byok_for_model(model: str) -> bool:
         return False
 
 
+class ProviderKeyMissing(Exception):
+    """``model``'s provider is an openai_like one and has no key: no valid
+    project key and no env var on the pod.
+
+    Raised instead of resolving to None, which would let litellm send the
+    request with OPENAI_API_KEY. Run entry points check the model first
+    (``check_model_available``), so this is what the other LLM call sites
+    (enrichment, indexing, image analysis) fail with; each handles it the way
+    it handles any failed LLM call. Routes report ``code`` and ``provider``
+    the same way as for :class:`ProviderKeyDecryptDropped`.
+    """
+
+    code = "provider_key_missing"
+
+    def __init__(self, provider: str, model: str):
+        self.provider = provider
+        self.model = model
+        super().__init__(
+            f"Model {model} needs an API key for {provider}, and none is configured. "
+            f"Add one in Settings → LLM Provider Keys."
+        )
+
+
 class ProviderKeyDecryptDropped(Exception):
     """A stored provider key was just dropped because it could not be decrypted.
 
@@ -200,6 +252,8 @@ class ProviderKeyDecryptDropped(Exception):
     catch this and surface a clear, actionable error to the user — instead of
     letting LiteLLM emit the generic "Missing API Key" message.
     """
+
+    code = "provider_key_decrypt_failed"
 
     def __init__(self, provider: str):
         self.provider = provider
@@ -223,7 +277,13 @@ def resolve_api_key_or_raise_for_drop_using(
     then this helper per model — avoids re-querying and re-attempting the
     self-heal for every model in the loop.
     """
-    api_key = resolve_api_key_for_model(model, provider_keys)
+    try:
+        api_key = resolve_api_key_for_model(model, provider_keys)
+    except ProviderKeyMissing as exc:
+        # The decrypt drop is the reason there is no key; say that instead.
+        if exc.provider in dropped:
+            raise ProviderKeyDecryptDropped(exc.provider) from exc
+        raise
     if api_key is None and dropped:
         try:
             _, provider, _, _ = litellm.get_llm_provider(model)
@@ -243,7 +303,8 @@ def resolve_api_key_or_raise_for_drop(model: str) -> str | None:
     :class:`ProviderKeyDecryptDropped` when the model's provider was just
     dropped because its row could not be decrypted. Returns ``None`` when no
     key was ever configured (LiteLLM will then surface the standard "Missing
-    API Key" error downstream — same as before this change).
+    API Key" error downstream — same as before this change), except for an
+    openai_like provider, which raises :class:`ProviderKeyMissing`.
     """
     provider_keys, dropped = get_user_provider_keys_with_dropped()
     return resolve_api_key_or_raise_for_drop_using(model, provider_keys, dropped)

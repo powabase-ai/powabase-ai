@@ -64,8 +64,17 @@ dependencies = [
     # BERGET_API_KEY / BERGET_API_BASE) and its two models with litellm,
     # exports BERGET_MODEL_IDS (settings_registry imports it), and makes
     # reasoning_call_kwargs allow-list reasoning_effort, which litellm would
-    # otherwise drop for berget. Re-lock once 0.8.0 is published.
-    "powabase-agentic[rerankers]>=0.8.0",
+    # otherwise drop for berget.
+    # Floor at 0.10.0: it registers the Lyceum provider (`lyceum/...` ids,
+    # LYCEUM_API_KEY / LYCEUM_API_BASE) and its three models with litellm,
+    # exports LYCEUM_MODEL_IDS and LYCEUM_MODELS (settings_registry imports
+    # them), and allow-lists reasoning_effort for lyceum as it does for
+    # berget. The same release (powabase-ai/agentic#57, d6fa78f or later)
+    # adds Agent(parallel_tool_calls=...), which the agent routes pass for an
+    # agent that sets it (an older agentic raises TypeError there), and
+    # agentic.llm.routing.supports_parallel_tool_calls, which
+    # services/agent_settings.py imports.
+    "powabase-agentic[rerankers]>=0.10.0",
     "pglast>=8.4",
 ]
 

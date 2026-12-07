@@ -3,8 +3,9 @@
 Covers β buffer + persistence filter + complete-event content + failure-path
 events persistence in ``agents.py:run_agent_stream`` — specifically the
 ReAct streaming branch (``if tools:``). The chat-style branch (no tools,
-calls ``Agent.stream()``) is exercised only by the regression test that
-verifies it remains unchanged (no content_delta emission).
+calls ``Agent.stream()``) is exercised by the classes that patch
+``Agent.stream`` and by ``TestToolLessStreamedAnswerIsCleaned``, which runs
+the real ``Agent.stream()`` on a stream stubbed at litellm.
 
 Tests patch ``agentic.agent.agent.Agent.run`` to drive the route's worker
 thread without touching a real LLM. The patched function emits events via
@@ -1888,3 +1889,153 @@ class TestPreloadKbsCannotSetTheReservedKey:
             )
         assert resp.status_code == 200
         assert seen["configs"] == [{"id": kb_id}]
+
+
+class TestWithheldStreamedAnswer:
+    """agentic withheld the final answer (it held tool-call markup) after
+    some of it was streamed: the terminal chunk, the complete event and the
+    stored run carry no answer, as for an empty one. A streamed answer that
+    was not withheld is stored from the buffer as before."""
+
+    def _run(self, client, app, react_agent_id, auth_headers, monkeypatch, withheld):
+        monkeypatch.setattr(
+            "agentic_project_service.routes.agents.check_model_available", lambda model: None
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        marker = f"withheld-{uuid.uuid4()}"
+
+        def fake_run(messages, *, context=None, tools=None, **kwargs):
+            context.emit_event({"type": "content_delta", "delta": "Let me search. "})
+            if withheld:
+                context.emit_event(
+                    {"type": "final_answer_withheld", "step": 1, "reason": "tool_call_markup"}
+                )
+                return _make_fake_agent_output(None)
+            context.emit_event({"type": "content_delta", "delta": "Found it."})
+            return _make_fake_agent_output("Let me search. Found it.")
+
+        with patch("agentic.agent.agent.Agent.run", side_effect=fake_run):
+            resp = client.post(
+                f"/api/agents/{react_agent_id}/run/stream",
+                json={"message": marker},
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            row = db.session.execute(
+                text(
+                    'SELECT content, status FROM "ai".agent_runs WHERE input_messages::text LIKE :q'
+                ),
+                {"q": f"%{marker}%"},
+            ).fetchone()
+        return events, row
+
+    def test_a_withheld_answer_is_not_stored(
+        self, client, app, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        events, row = self._run(client, app, react_agent_id, auth_headers, monkeypatch, True)
+
+        chunks = [e for e in events if e.get("event") == "chunk"]
+        assert [c["content"] for c in chunks] == [""]
+        complete = [e for e in events if e.get("event") == "complete"]
+        assert complete[0]["content"] == ""
+        assert row is not None
+        assert row[0] == ""
+        assert row[1] == "completed"
+
+    def test_an_answer_not_withheld_is_stored_from_the_buffer(
+        self, client, app, mock_auth, auth_headers, react_agent_id, monkeypatch
+    ):
+        events, row = self._run(client, app, react_agent_id, auth_headers, monkeypatch, False)
+
+        complete = [e for e in events if e.get("event") == "complete"]
+        assert complete[0]["content"] == "Let me search. Found it."
+        assert row[0] == "Let me search. Found it."
+
+
+class TestToolLessStreamedAnswerIsCleaned:
+    """An agent without tools streams through ``Agent.stream()``, with the
+    real agentic and the model's stream stubbed at litellm.
+
+    agentic (0.10.0 on) applies its answer rule (``clean_final_answer``: a
+    trailing end-of-turn token is stripped, tool-call markup is never shown)
+    in ``Agent.stream()`` too, so the deltas, the terminal chunk and the
+    stored run all carry the cleaned answer."""
+
+    END_OF_TURN = ["Hello ", "world.<|im", "_end|>"]
+    MARKUP = (
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"
+        '<|tool_call_argument_begin|>{"q": "invented"}<|tool_call_end|>'
+    )
+
+    @staticmethod
+    def _stream(deltas):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        def chunks():
+            for d in deltas:
+                yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=d))])
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content=None), finish_reason="stop")]
+            )
+
+        return chunks()
+
+    def _run(self, client, app, chat_agent_id, auth_headers, monkeypatch, deltas):
+        import litellm
+
+        monkeypatch.setattr(
+            "agentic_project_service.routes.agents.check_model_available", lambda model: None
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        monkeypatch.setattr(litellm, "completion", lambda **kwargs: self._stream(deltas))
+        marker = f"tool-less-{uuid.uuid4()}"
+
+        resp = client.post(
+            f"/api/agents/{chat_agent_id}/run/stream",
+            json={"message": marker},
+            headers=auth_headers,
+            buffered=True,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            row = db.session.execute(
+                text(
+                    'SELECT content, status FROM "ai".agent_runs WHERE input_messages::text LIKE :q'
+                ),
+                {"q": f"%{marker}%"},
+            ).fetchone()
+        assert row is not None
+        assert row[1] == "completed"
+        shown = "".join(e["delta"] for e in events if e.get("event") == "content_delta")
+        chunks = [e["content"] for e in events if e.get("event") == "chunk"]
+        return shown, chunks, row[0]
+
+    def test_a_trailing_end_of_turn_token_is_stripped(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        shown, chunks, stored = self._run(
+            client, app, chat_agent_id, auth_headers, monkeypatch, self.END_OF_TURN
+        )
+
+        assert (shown, chunks, stored) == ("Hello world.", ["Hello world."], "Hello world.")
+
+    def test_tool_call_markup_is_never_shown_or_stored(
+        self, client, app, mock_auth, auth_headers, chat_agent_id, monkeypatch
+    ):
+        shown, chunks, stored = self._run(
+            client,
+            app,
+            chat_agent_id,
+            auth_headers,
+            monkeypatch,
+            ["Let me look. ", self.MARKUP[:30], self.MARKUP[30:]],
+        )
+
+        leaked = ["<|tool_call" in text_ for text_ in (shown, *chunks, stored or "")]
+        assert not any(leaked)

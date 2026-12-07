@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from agentic.llm.setup import BERGET_MODEL_IDS
+from agentic.llm.setup import BERGET_MODEL_IDS, LYCEUM_MODEL_IDS, LYCEUM_MODELS
 from flask import g, has_app_context
 from sqlalchemy import text
 
@@ -86,13 +86,32 @@ _LLM_MODEL_CHOICES = [
     # id list, which is what lets these pass the resolve/cost/function-calling
     # checks in tests/unit/test_llm_model_choices.py.
     *BERGET_MODEL_IDS,
+    # Lyceum — open-weight models behind an OpenAI-compatible API (provider
+    # key LYCEUM_API_KEY or a "lyceum" BYOK row):
+    # lyceum/moonshotai/kimi-k3.1-pro, lyceum/z-ai/glm-5.3 and
+    # lyceum/z-ai/glm-5.3-flash. As with Berget, powabase-agentic registers
+    # the provider and the models with litellm and owns the id list.
+    *LYCEUM_MODEL_IDS,
 ]
 
-# The workflow-copilot setting deliberately does NOT offer the Berget models
-# (yet): whether the copilot may run on them is an open product decision, and
-# the boot cost guard in main.py only checks COPILOT_MODEL_OPTIONS. Pinned by
-# tests/unit/test_berget_provider.py; drop the filter once it is decided.
-_COPILOT_MODEL_CHOICES = [m for m in _LLM_MODEL_CHOICES if m not in BERGET_MODEL_IDS]
+# The workflow-copilot setting deliberately does NOT offer the Berget or
+# Lyceum models (yet): whether the copilot may run on them is an open product
+# decision, and the boot cost guard in main.py only checks
+# COPILOT_MODEL_OPTIONS. Pinned by tests/unit/test_berget_provider.py and
+# tests/unit/test_lyceum_provider.py; drop the filter once it is decided.
+_COPILOT_MODEL_CHOICES = [
+    m for m in _LLM_MODEL_CHOICES if m not in BERGET_MODEL_IDS and m not in LYCEUM_MODEL_IDS
+]
+
+# VISION_MODEL is sent images, so it does not offer a Lyceum model that takes
+# text only: lyceum/z-ai/glm-5.3 answers 400 to an image part. Which Lyceum
+# models take images is read from powabase-agentic's own entries for them
+# (LYCEUM_MODELS), not from litellm's model map, whose entry for a model can
+# come from litellm itself. Only the Lyceum ids are filtered; every other
+# model in the shared list is offered here as before.
+_VISION_MODEL_CHOICES = [
+    m for m in _LLM_MODEL_CHOICES if LYCEUM_MODELS.get(m, {}).get("supports_vision", True)
+]
 
 _EMBEDDING_MODEL_CHOICES = [
     # OpenAI
@@ -443,7 +462,7 @@ def _build_registry() -> dict[str, SettingDef]:
             label="Vision Analysis Model",
             type="str",
             default="gpt-5-mini",
-            choices=_LLM_MODEL_CHOICES,
+            choices=_VISION_MODEL_CHOICES,
             subcategory="llm_model",
             description="LLM model used for image analysis in web_scrape (include_images).",
         ),

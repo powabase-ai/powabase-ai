@@ -13,7 +13,9 @@ invariant holds uniformly:
 
 The contextmanager:
 1. Resolves the BYOK key for the model (or returns None to let litellm
-   read its env).
+   read its env). For an openai_like provider (Berget, Lyceum) with no key
+   at all it raises ``ProviderKeyMissing`` before anything is sent: litellm
+   would otherwise send the request with OPENAI_API_KEY.
 2. Enters ``billing.llm_call_scope()`` so the BYOK-skip gate is armed.
 
 The caller must pass the yielded ``api_key`` as the ``api_key=`` kwarg
@@ -72,6 +74,8 @@ def with_llm_key(model: str):
     """Resolve the operator's key for ``model`` and open the billing metered scope.
 
     Yields the resolved API key (or ``None`` -> litellm reads the platform env var).
+    Raises ``ProviderKeyMissing`` on entry, before the metered scope opens,
+    when ``model``'s provider is openai_like and has no key.
     BYOK resolution is RESERVE (ships in OSS); the metered scope is a no-op in OSS
     and arms the recoup gate in cloud (see billing_port / CloudBillingAdapter).
 

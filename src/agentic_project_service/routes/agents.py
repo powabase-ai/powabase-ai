@@ -51,6 +51,12 @@ from ..services.run_context import (
     reset_run_id,
     set_run_id,
 )
+from ..services.agent_settings import (
+    agent_model_error,
+    agent_parallel_tool_calls_kwargs,
+    agent_settings_error,
+    parallel_tool_calls_model_error,
+)
 from ..services.settings_registry import get_setting
 from sqlalchemy.exc import IntegrityError
 
@@ -109,6 +115,7 @@ from ..services.run_registry import (
 )
 from ..services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    ProviderKeyMissing,
     resolve_api_key_or_raise_for_drop,
 )
 from ._runtime_kb import validate_runtime_knowledge_bases
@@ -128,6 +135,14 @@ logger = logging.getLogger(__name__)
 _AGENT_RUN_ESTIMATED_COST = 1_000
 
 agents_bp = Blueprint("agents", __name__, url_prefix="/api/agents")
+
+
+def _final_answer_withheld(events) -> bool:
+    """True if agentic withheld the run's final answer (it held tool-call
+    markup, a tool call the model wrote as text; see
+    ``agentic.llm.clean_final_answer``): the streamed buffer holds text from
+    before the markup, which must not become the answer."""
+    return any(e.get("type") == "final_answer_withheld" for e in events)
 
 
 def _preresponse_edited(events) -> bool:
@@ -487,6 +502,14 @@ def create_agent():
     data = request.get_json()
     if not data or not data.get("name"):
         return jsonify({"error": "Name is required"}), 400
+    model_error = agent_model_error(data)
+    if model_error:
+        return jsonify({"error": model_error}), 400
+    settings_error = agent_settings_error(
+        data.get("settings"), data.get("model") or get_setting("AGENT_DEFAULT_MODEL")
+    )
+    if settings_error:
+        return jsonify({"error": settings_error}), 400
 
     agent_id = str(uuid.uuid4())
 
@@ -549,6 +572,25 @@ def get_agent(agent_id: str):
     )
 
 
+def _stored_model_and_settings(agent_id: str) -> tuple[Any, Any] | None:
+    """The agent's stored model and settings, or None when there is no such
+    agent.
+
+    The row stays locked until the caller's transaction ends, so a
+    concurrent PATCH that changes the other half waits and is checked against
+    this one's result: without the lock, one PATCH changing the model and one
+    changing parallel_tool_calls could each pass against the old row."""
+    try:
+        uuid.UUID(agent_id)
+    except ValueError:
+        return None
+    row = db.session.execute(
+        text(f'SELECT model, settings FROM "{AI_SCHEMA}".agents WHERE id = :id FOR UPDATE'),
+        {"id": agent_id},
+    ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
 @agents_bp.route("/<agent_id>", methods=["PATCH"])
 @require_service_role
 def update_agent(agent_id: str):
@@ -559,6 +601,34 @@ def update_agent(agent_id: str):
 
     updates = []
     params = {"id": agent_id}
+
+    model_error = agent_model_error(data)
+    if model_error:
+        return jsonify({"error": model_error}), 400
+
+    # A new model or new settings are checked together with the other half as
+    # the agent will have it: a model change alone can make a stored
+    # parallel_tool_calls one the model refuses. The stored half is read
+    # under a row lock, which the UPDATE below commits (or a refusal rolls
+    # back).
+    if "settings" in data:
+        settings_error = agent_settings_error(data["settings"])
+        if settings_error:
+            return jsonify({"error": settings_error}), 400
+    if "model" in data or agent_parallel_tool_calls_kwargs(data.get("settings")):
+        stored = None
+        if "settings" not in data or "model" not in data:
+            stored = _stored_model_and_settings(agent_id)
+            if stored is None:
+                return jsonify({"error": "Agent not found"}), 404
+        settings = data["settings"] if "settings" in data else stored[1]
+        model = (data["model"] if "model" in data else stored[0]) or get_setting(
+            "AGENT_DEFAULT_MODEL"
+        )
+        settings_error = parallel_tool_calls_model_error(settings, model)
+        if settings_error:
+            db.session.rollback()
+            return jsonify({"error": settings_error}), 400
 
     if "name" in data:
         updates.append("name = :name")
@@ -1656,13 +1726,14 @@ def run_agent(agent_id: str):
 
     # Resolve provider API key from DB. The helper self-heals undecryptable
     # rows (issue #246) and raises ProviderKeyDecryptDropped if the model's
-    # provider was just dropped — surface that as an actionable error.
+    # provider was just dropped — surface that as an actionable error. It
+    # raises ProviderKeyMissing for a Berget/Lyceum model with no key at all,
+    # which check_model_available above normally answers first (a key deleted
+    # in between still lands here).
     try:
         provider_api_key = resolve_api_key_or_raise_for_drop(agent_model)
-    except ProviderKeyDecryptDropped as exc:
-        return jsonify(
-            {"error": str(exc), "code": "provider_key_decrypt_failed", "provider": exc.provider}
-        ), 400
+    except (ProviderKeyDecryptDropped, ProviderKeyMissing) as exc:
+        return jsonify({"error": str(exc), "code": exc.code, "provider": exc.provider}), 400
 
     # Agent-level default, overridden by request-level param
     max_context_tokens = data.get(
@@ -1812,6 +1883,7 @@ def run_agent(agent_id: str):
             name=agent_name,
             api_key=provider_api_key,
             reasoning_effort=agent_settings.get("reasoning_effort"),
+            **agent_parallel_tool_calls_kwargs(agent_settings),
         )
 
         # Build messages with history (drops cross-provider reasoning artifacts)
@@ -2097,13 +2169,14 @@ def run_agent_stream(agent_id: str):
 
     # Resolve provider API key from DB. The helper self-heals undecryptable
     # rows (issue #246) and raises ProviderKeyDecryptDropped if the model's
-    # provider was just dropped — surface that as an actionable error.
+    # provider was just dropped — surface that as an actionable error. It
+    # raises ProviderKeyMissing for a Berget/Lyceum model with no key at all,
+    # which check_model_available above normally answers first (a key deleted
+    # in between still lands here).
     try:
         provider_api_key = resolve_api_key_or_raise_for_drop(agent_model)
-    except ProviderKeyDecryptDropped as exc:
-        return jsonify(
-            {"error": str(exc), "code": "provider_key_decrypt_failed", "provider": exc.provider}
-        ), 400
+    except (ProviderKeyDecryptDropped, ProviderKeyMissing) as exc:
+        return jsonify({"error": str(exc), "code": exc.code, "provider": exc.provider}), 400
 
     # Agent-level default, overridden by request-level param
     max_context_tokens = data.get(
@@ -2347,6 +2420,7 @@ def run_agent_stream(agent_id: str):
                     max_tokens=max_tokens_setting,
                     api_key=provider_api_key,
                     reasoning_effort=agent_settings.get("reasoning_effort"),
+                    **agent_parallel_tool_calls_kwargs(agent_settings),
                 )
 
                 # Build messages with history (drops cross-provider reasoning artifacts;
@@ -2544,6 +2618,16 @@ def run_agent_stream(agent_id: str):
                         run_id,
                     )
                     final_content = output.content
+                if streaming_enabled and _final_answer_withheld(events_for_db):
+                    # Live clients already received the withheld tokens; the
+                    # terminal chunk and the persisted row carry no answer, as
+                    # for an empty one.
+                    logger.warning(
+                        "agentic withheld a STREAMED agent answer (run=%s); live "
+                        "clients saw it before the correction.",
+                        run_id,
+                    )
+                    final_content = output.content or ""
 
                 # M7 observability log — one line per terminal-of-run
                 duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
@@ -2792,6 +2876,7 @@ def run_agent_stream(agent_id: str):
                 name=agent_name,
                 api_key=provider_api_key,
                 reasoning_effort=agent_settings.get("reasoning_effort"),
+                **agent_parallel_tool_calls_kwargs(agent_settings),
             )
 
             # Build messages with history (drops cross-provider reasoning artifacts;

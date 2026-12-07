@@ -69,7 +69,6 @@ from agentic_project_service.services import billing_port  # noqa: E402
 from tests.support.billing import RecordingBillingAdapter  # noqa: E402
 from tests.support.citation_schema import ensure_citation_schema  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # Core fixtures
 # ---------------------------------------------------------------------------

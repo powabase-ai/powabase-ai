@@ -644,3 +644,124 @@ class TestSubAgentToolsActAsTheCaller:
     def test_service_role_run(self, client, mock_auth, auth_headers, orch_with_agent, monkeypatch):
         callers = self._captured_callers(client, orch_with_agent, auth_headers, monkeypatch)
         assert all(c is not None and not c.is_end_user for c in callers)
+
+
+class TestWithheldStreamedAnswer:
+    """agentic withheld an agent's final answer in the run (it held tool-call
+    markup) after some of it was streamed: as on the agent route, the
+    terminal chunk and the stored run carry the orchestration's output
+    content, not the streamed buffer."""
+
+    def _run(self, client, app, orch_id, auth_headers, monkeypatch, withheld):
+        monkeypatch.setattr(
+            "agentic_project_service.routes.orchestrations.check_model_available",
+            lambda model: None,
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        leaked = "<|tool_call_begin|>functions.search:0<|tool_call_end|>"
+
+        def fake_run(input, context=None, **kwargs):
+            context.emit_event({"type": "content_delta", "delta": "Delegating. "})
+            if withheld:
+                context.emit_event({"type": "content_delta", "delta": leaked})
+                context.emit_event(
+                    {"type": "final_answer_withheld", "step": 1, "reason": "tool_call_markup"}
+                )
+                return _make_completed_output(context.execution_id, None)
+            context.emit_event({"type": "content_delta", "delta": "Done."})
+            return _make_completed_output(context.execution_id, "Done.")
+
+        with patch(
+            "agentic.orchestration.orchestration.Orchestration.run",
+            side_effect=fake_run,
+        ):
+            resp = client.post(
+                f"/api/orchestrations/{orch_id}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            row = db.session.execute(
+                text(
+                    'SELECT content, status FROM "ai".orchestration_runs '
+                    "WHERE orchestration_id = :oid"
+                ),
+                {"oid": orch_id},
+            ).fetchone()
+        return events, row
+
+    def test_a_withheld_answer_is_not_stored(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        events, row = self._run(client, app, orch_with_agent, auth_headers, monkeypatch, True)
+
+        chunks = [e for e in events if e.get("event") == "chunk"]
+        assert [c["content"] for c in chunks] == [""]
+        assert row is not None
+        assert row[0] == ""
+        assert "<|" not in json.dumps([e for e in events if e.get("event") != "content_delta"])
+
+    def test_an_answer_not_withheld_is_stored_from_the_buffer(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        events, row = self._run(client, app, orch_with_agent, auth_headers, monkeypatch, False)
+
+        chunks = [e for e in events if e.get("event") == "chunk"]
+        assert [c["content"] for c in chunks] == ["Delegating. Done."]
+        assert row[0] == "Delegating. Done."
+
+
+class TestProviderKeyMissingOnTheStream:
+    """A Berget or Lyceum model with no key at all, found while the
+    orchestration is built: the stream ends with an error event carrying
+    ``code`` and ``provider``, nothing runs, and it is not logged as a
+    failed run."""
+
+    def test_the_error_event_names_the_code_and_provider(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch, caplog
+    ):
+        from agentic_project_service.services.ai_provider_keys_resolver import (
+            ProviderKeyMissing,
+        )
+
+        monkeypatch.setattr(
+            "agentic_project_service.routes.orchestrations.check_model_available",
+            lambda model: None,
+        )
+
+        def no_key(*args, **kwargs):
+            raise ProviderKeyMissing("lyceum", "lyceum/z-ai/glm-5.3-flash")
+
+        with (
+            patch(
+                "agentic_project_service.services.orchestration.build_orchestration",
+                side_effect=no_key,
+            ),
+            patch("agentic.orchestration.orchestration.Orchestration.run") as run,
+            caplog.at_level("INFO"),
+        ):
+            resp = client.post(
+                f"/api/orchestrations/{orch_with_agent}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        errors = [e for e in _parse_sse_events(resp.get_data()) if e.get("event") == "error"]
+        assert len(errors) == 1
+        assert errors[0]["code"] == "provider_key_missing"
+        assert errors[0]["provider"] == "lyceum"
+        assert "Settings" in errors[0]["error"]
+        run.assert_not_called()
+        assert "Orchestration run failed" not in caplog.text
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+        with app.app_context():
+            count = db.session.execute(
+                text('SELECT count(*) FROM "ai".orchestration_runs WHERE orchestration_id = :oid'),
+                {"oid": orch_with_agent},
+            ).scalar()
+        assert count == 0

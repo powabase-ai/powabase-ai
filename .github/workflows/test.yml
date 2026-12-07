@@ -154,6 +154,25 @@ jobs:
       # tests/test_stale_runs_store.py pins the stale-run sweep's SELECT and its
       # uuid[] UPDATE, and the session list's metadata grouping, which the unit
       # tier only sees as strings.
+      #
+      # tests/test_ai_provider_keys_routes.py pins what saving a provider key
+      # answers and stores: a hard fail stores nothing, a soft fail stores the
+      # row as not validated and says why, a malformed key is refused before
+      # any provider is called, and the batch PUT does the same as a POST.
+      #
+      # tests/route/test_agent_settings_routes.py pins that an agent's
+      # parallel_tool_calls is refused for a model that does not take it, on
+      # create and on a PATCH (one that changes only the model is checked
+      # against the stored settings, read by the PATCH's own SELECT ... FOR
+      # UPDATE, so two racing PATCHes cannot both pass), and that a model
+      # that is not a string is refused. The
+      # withheld-answer classes pin that a streamed answer agentic withheld is
+      # stored as no answer on both run streams, and the provider-key class
+      # that a keyless Berget/Lyceum model ends the orchestration stream with
+      # a typed error event. TestToolLessStreamedAnswerIsCleaned pins what an
+      # agent without tools shows and stores for an answer agentic's answer
+      # rule cleans: as written before the agentic release that applies the
+      # rule in Agent.stream(), cleaned from it on.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -189,6 +208,12 @@ jobs:
             tests/test_agent_mcp_citation_mapping.py \
             tests/route/test_agent_streaming_citations.py \
             tests/test_stale_runs_store.py \
+            tests/test_ai_provider_keys_routes.py \
+            tests/route/test_agent_settings_routes.py \
+            "tests/route/test_agent_streaming.py::TestWithheldStreamedAnswer" \
+            "tests/route/test_orchestration_streaming.py::TestWithheldStreamedAnswer" \
+            "tests/route/test_orchestration_streaming.py::TestProviderKeyMissingOnTheStream" \
+            "tests/route/test_agent_streaming.py::TestToolLessStreamedAnswerIsCleaned" \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"

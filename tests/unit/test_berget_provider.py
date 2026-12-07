@@ -23,6 +23,7 @@ from agentic_project_service.routes import ai_provider_keys as akeys_route
 from agentic_project_service.services import ai_provider_keys_resolver, llm_availability
 from agentic_project_service.services.ai_provider_keys_resolver import (
     ProviderKeyDecryptDropped,
+    ProviderKeyMissing,
     get_all_user_provider_keys,
     project_has_byok_for_model,
     resolve_api_key_for_model,
@@ -79,8 +80,12 @@ def test_byok_row_wins_over_env_key(monkeypatch):
 
 
 def test_other_providers_keys_are_not_used_for_berget(no_berget_env):
+    """No Berget key: the resolver refuses rather than answer None, which
+    would let litellm send the request with OPENAI_API_KEY."""
     keys = {"openai": "sk-openai", "openrouter": "sk-or"}
-    assert resolve_api_key_for_model(KIMI, keys) is None
+    with pytest.raises(ProviderKeyMissing) as exc_info:
+        resolve_api_key_for_model(KIMI, keys)
+    assert exc_info.value.provider == "berget"
 
 
 def test_dropped_berget_key_raises_actionable_error(no_berget_env):
@@ -136,7 +141,13 @@ def test_berget_is_a_storable_byok_provider():
     return_value={"role": "service_role", "is_service_role": True},
 )
 def test_platform_supported_lists_berget_when_env_key_set(_jwt, monkeypatch):
-    for env in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"):
+    for env in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LYCEUM_API_KEY",
+    ):
         monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv("BERGET_API_KEY", "env-berget-key")
     app = Flask(__name__)
@@ -454,7 +465,7 @@ def test_upsert_stores_berget_row_validity_from_the_probe(result, is_valid):
         patch.object(akeys_route, "AIProviderKey") as model,
     ):
         db.session.query.return_value.filter_by.return_value.first.return_value = None
-        _, created = akeys_route._upsert_key("berget", "berget-key")
+        _, created, _ = akeys_route._upsert_key("berget", "berget-key")
 
     assert created is True
     assert model.call_args.kwargs["is_valid"] is is_valid
@@ -511,9 +522,9 @@ def test_berget_models_are_kept_out_of_the_copilot_setting(model):
     assert model not in SETTINGS_REGISTRY["copilot_model"].choices
 
 
-def test_copilot_setting_keeps_every_non_berget_model():
+def test_copilot_setting_keeps_every_non_berget_non_lyceum_model():
     assert SETTINGS_REGISTRY["copilot_model"].choices == [
-        m for m in _LLM_MODEL_CHOICES if not m.startswith("berget/")
+        m for m in _LLM_MODEL_CHOICES if not m.startswith(("berget/", "lyceum/"))
     ]
 
 
