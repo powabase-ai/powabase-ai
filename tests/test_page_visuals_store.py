@@ -20,6 +20,7 @@ from agentic_project_service.services import page_visuals as pv
 from agentic_project_service.tasks import page_visuals as task_mod
 
 LONG_TEXT = "The parties agree on the following terms and conditions. " * 10
+PICTURE = '![img-0.jpeg]\n**{"image_type": "image", "description": "A photograph."}**'
 
 
 @pytest.fixture(autouse=True)
@@ -113,7 +114,7 @@ def _source(sid):
 class FakeStorage:
     def download_from_path(self, path):
         if "/page_text/" in path:
-            return (LONG_TEXT if path.endswith("page_1.txt") else "").encode()
+            return (LONG_TEXT if path.endswith("page_1.txt") else PICTURE).encode()
         return b"png:" + path.encode()
 
 
@@ -141,7 +142,7 @@ class TestRunClassification:
         assert [
             (r["page"], r["visual"], r["visual_category"], r["visual_by"])
             for r in derivatives["image"]
-        ] == [(1, False, "text", "model"), (2, True, "little_text", "rule")]
+        ] == [(1, False, "text", "model"), (2, True, "picture", "rule")]
         assert derivatives["page_text"] == _page_texts(sid, [1, 2])
         assert auto_metadata["page_visuals"]["status"] == "done"
         assert auto_metadata["page_visuals"]["by_rule"] == 1
@@ -184,33 +185,127 @@ class TestRunClassification:
 
         assert task_mod.run_classification(sid)["status"] == "success"
 
-    def test_records_replaced_meanwhile_keep_no_stale_flag(self, client, classify, monkeypatch):
-        sid = _add_source()
+    def test_a_reextraction_during_the_run_drops_its_results(self, client, classify, monkeypatch):
+        """A re-extraction writes the same image paths again, so the paths
+        cannot tell the records apart: the claim records the extraction it
+        read, extraction clears the claim, and the stale run stores nothing."""
+        from agentic_project_service.tasks.extraction import update_source_extraction_result
+
+        sid = _add_source(auto_metadata={"extracted_at": "2026-01-01T00:00:00"})
+        new_derivatives = {"image": _images(sid, [1, 2]), "page_text": _page_texts(sid, [1, 2])}
         real = task_mod.classify_pages
 
-        def classify_then_reextract(*args, **kwargs):
-            out = real(*args, **kwargs)
-            # A re-extraction replaces the records while the pages are classified.
-            db.session.execute(
-                text('UPDATE "ai".sources SET derivatives = CAST(:d AS jsonb) WHERE id = :id'),
-                {
-                    "id": sid,
-                    "d": json.dumps(
-                        {"image": [{"page": 1, "format": "png", "storage_path": "b/new/p1.png"}]}
-                    ),
-                },
+        def reextract_then_classify(*args, **kwargs):
+            update_source_extraction_result(
+                sid, new_derivatives, {"extracted_at": "2026-02-02T00:00:00"}
             )
-            db.session.commit()
-            return out
+            return real(*args, **kwargs)
 
-        monkeypatch.setattr(task_mod, "classify_pages", classify_then_reextract)
+        monkeypatch.setattr(task_mod, "classify_pages", reextract_then_classify)
+
+        assert task_mod.run_classification(sid)["status"] == "stale"
+
+        derivatives, auto_metadata = _source(sid)
+        assert derivatives == new_derivatives  # no flag from the old text
+        assert "page_visuals" not in auto_metadata
+
+        # The new extraction is classified by the next run.
+        monkeypatch.setattr(task_mod, "classify_pages", real)
+        assert task_mod.run_classification(sid)["status"] == "success"
+        assert all("visual" in r for r in _source(sid)[0]["image"])
+
+    def test_a_claim_from_another_extraction_is_taken_over(self, client, classify):
+        live = {
+            "extracted_at": "2026-02-02T00:00:00",
+            "page_visuals": {
+                "status": "running",
+                "run_id": "old",
+                "extracted_at": "2026-01-01T00:00:00",
+                "heartbeat_at": datetime.now(UTC).isoformat(),
+            },
+        }
+        sid = _add_source(auto_metadata=live)
 
         assert task_mod.run_classification(sid)["status"] == "success"
 
-        derivatives, _ = _source(sid)
-        assert derivatives == {
-            "image": [{"page": 1, "format": "png", "storage_path": "b/new/p1.png"}]
-        }
+    def test_no_transaction_is_open_while_pages_are_classified(self, client, classify, monkeypatch):
+        sid = _add_source()
+        kb = _add_kb({"context_mode": "auto"})
+        real = task_mod.classify_pages
+        seen = []
+
+        def check(*args, **kwargs):
+            seen.append(db.session().in_transaction())
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(task_mod, "classify_pages", check)
+
+        task_mod.run_classification(sid, knowledge_base_id=kb)
+
+        assert seen == [False]
+
+    def test_results_are_stored_batch_by_batch_with_a_heartbeat(
+        self, client, classify, monkeypatch
+    ):
+        sid = _add_source()
+        monkeypatch.setattr(task_mod, "BATCH_PAGES", 1)
+        beats = []
+        real_store = task_mod.store_batch
+
+        def store(source_id, run_id, results):
+            ok = real_store(source_id, run_id, results)
+            beats.append(_source(source_id)[1]["page_visuals"]["heartbeat_at"])
+            return ok
+
+        monkeypatch.setattr(task_mod, "store_batch", store)
+
+        task_mod.run_classification(sid)
+
+        assert len(beats) == 2 and beats[0] <= beats[1]
+        assert all("visual" in r for r in _source(sid)[0]["image"])
+
+    def test_a_batch_with_no_result_does_not_rewrite_the_records(self, client, monkeypatch):
+        sid = _add_source()
+        monkeypatch.setattr(task_mod, "get_storage", lambda: FakeStorage())
+        monkeypatch.setattr(task_mod, "classify_with_model", lambda *a, **k: None)
+        merges = []
+        real_merge = task_mod.merge_page_visuals
+        monkeypatch.setattr(
+            task_mod, "merge_page_visuals", lambda d, r: merges.append(len(r)) or real_merge(d, r)
+        )
+        monkeypatch.setattr(task_mod, "BATCH_PAGES", 1)
+
+        task_mod.run_classification(sid)
+
+        # Page 1 (asked) fails; page 2 (a picture) is classified by rule.
+        assert merges == [1]
+
+    def test_consecutive_failures_stop_the_run_and_are_reported(self, client, monkeypatch):
+        kb = _add_kb({"context_mode": "auto"})
+        n = 8
+        sid = _add_source(
+            {"image": _images("s", range(1, n + 1)), "page_text": _page_texts("s", range(1, n + 1))}
+        )
+        _attach(kb, sid)
+
+        class TextStorage(FakeStorage):
+            def download_from_path(self, path):
+                return LONG_TEXT.encode() if "/page_text/" in path else b"png"
+
+        calls = []
+        monkeypatch.setattr(task_mod, "get_storage", lambda: TextStorage())
+        monkeypatch.setattr(
+            task_mod, "classify_with_model", lambda *a, **k: calls.append(1) and None
+        )
+        monkeypatch.setattr(task_mod, "BATCH_PAGES", 2)
+
+        result = task_mod.run_classification(sid, knowledge_base_id=kb)
+
+        assert result["aborted"] is True and len(calls) <= pv.MAX_CONSECUTIVE_FAILURES + 1
+        status = task_mod.kb_page_visuals_status(kb)
+        assert status["failed_sources"] == 1
+        assert status["unclassified"] == n
+        assert "in a row" in status["last_error"]
 
     def test_a_failure_releases_the_claim(self, client, monkeypatch):
         sid = _add_source()
@@ -294,12 +389,21 @@ class TestKbBackfill:
             "text": 1,
             "unclassified": 3,
             "running": 1,
+            "failed_pages": 0,
+            "failed_sources": 0,
+            "last_error": None,
         }
 
 
 class TestRoutes:
     def test_get_reports_the_status(self, client, mock_auth, auth_headers):
-        kb = _add_kb()
+        kb = _add_kb(
+            {
+                "method": "vector_search",
+                "context_mode": "auto",
+                "page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"},
+            }
+        )
         _attach(kb, _add_source())
 
         resp = client.get(f"/api/knowledge-bases/{kb}/page-visuals", headers=auth_headers)
@@ -307,12 +411,17 @@ class TestRoutes:
         assert resp.status_code == 200
         assert resp.get_json() == {
             "knowledge_base_id": kb,
+            "context_mode": "auto",
+            "classifier": {"model": "gpt-5-mini", "reasoning_effort": "low"},
             "sources": 1,
             "pages": 2,
             "visual": 0,
             "text": 0,
             "unclassified": 2,
             "running": 0,
+            "failed_pages": 0,
+            "failed_sources": 0,
+            "last_error": None,
         }
 
     def test_post_queues_the_backfill(self, client, mock_auth, auth_headers, monkeypatch):

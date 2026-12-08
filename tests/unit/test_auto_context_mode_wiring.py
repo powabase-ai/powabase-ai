@@ -86,7 +86,8 @@ class TestResolvePageImages:
         assert sorted(r["page"] for r in result[SRC]) == [1, 3]
         assert len(fake_storage.fetched) == 2
 
-    def test_an_auto_hit_without_pages_fetches_the_flagged_pages(self, fake_storage):
+    def test_an_auto_hit_without_pages_fetches_no_image(self, fake_storage):
+        """A page-less auto hit (a whole document) is shown as text."""
         db = _FakeDbSession([(SRC, self._derivs())])
         item = RetrievedItem(
             item_id="x", text="t", score=1.0, source_id=SRC, knowledge_base_id=KB, meta={}
@@ -94,7 +95,41 @@ class TestResolvePageImages:
 
         result = ch._resolve_page_images(db, [item], visual_only_kbs=frozenset({KB}))
 
-        assert sorted(r["page"] for r in result[SRC]) == [1, 3]
+        assert result == {}
+        assert fake_storage.fetched == []
+
+    def test_a_flagged_page_whose_download_fails_is_listed_without_content(
+        self, fake_storage, monkeypatch
+    ):
+        db = _FakeDbSession([(SRC, self._derivs())])
+
+        def download(path):
+            if path.endswith("p3.png"):
+                raise RuntimeError("storage down")
+            fake_storage.fetched.append(path)
+            return b"png"
+
+        monkeypatch.setattr(fake_storage, "download_from_path", download)
+
+        result = ch._resolve_page_images(db, [_item(pages=(1, 3))], visual_only_kbs=frozenset({KB}))
+
+        assert [(r["page"], bool(r["content"])) for r in result[SRC]] == [(1, True), (3, False)]
+
+    def test_an_image_mode_page_whose_download_fails_is_left_out_as_before(
+        self, fake_storage, monkeypatch
+    ):
+        db = _FakeDbSession([(SRC, self._derivs())])
+
+        def download(path):
+            if path.endswith("p3.png"):
+                raise RuntimeError("storage down")
+            return b"png"
+
+        monkeypatch.setattr(fake_storage, "download_from_path", download)
+
+        result = ch._resolve_page_images(db, [_item(pages=(1, 3))])
+
+        assert [r["page"] for r in result[SRC]] == [1]
 
     def test_an_image_mode_hit_on_the_same_source_still_gets_every_page(self, fake_storage):
         db = _FakeDbSession([(SRC, self._derivs())])

@@ -41,10 +41,13 @@ class TestRule:
         assert pv.classify_by_rule("![chart](chart.png)\n\nQ3").category == "picture"
 
     @pytest.mark.parametrize("page_text", ["", "   \n ", "12", None])
-    def test_a_page_with_almost_no_text_is_visual_by_rule(self, page_text):
-        result = pv.classify_by_rule(page_text)
+    def test_a_page_with_almost_no_text_is_left_to_the_model(self, page_text):
+        """A blank page and an unread scan look the same in the text: the
+        model tells them apart, so a blank page is not sent as an image."""
+        assert pv.classify_by_rule(page_text) is None
 
-        assert result == pv.PageVisual(visual=True, category="little_text", by="rule")
+    def test_a_picture_with_no_text_at_all_is_visual_by_rule(self):
+        assert pv.classify_by_rule(MISTRAL_PICTURE).category == "picture"
 
     def test_a_picture_among_much_text_is_left_to_the_model(self):
         # A logo on a letter: the model decides whether it matters.
@@ -218,7 +221,7 @@ class FakeStorage:
 class TestClassifyPages:
     def test_rule_pages_make_no_model_call_and_the_rest_are_asked(self):
         derivatives = {"image": _records(3), "page_text": _texts(3)}
-        storage = FakeStorage({1: LONG_TEXT, 2: "", 3: LONG_TEXT})
+        storage = FakeStorage({1: LONG_TEXT, 2: MISTRAL_PICTURE, 3: LONG_TEXT})
         asked = []
 
         def ask(image, fmt, text):
@@ -229,9 +232,7 @@ class TestClassifyPages:
 
         assert results == {
             "bucket/s1/derivatives/image/image_page1.png": pv.PageVisual(False, "text", "model"),
-            "bucket/s1/derivatives/image/image_page2.png": pv.PageVisual(
-                True, "little_text", "rule"
-            ),
+            "bucket/s1/derivatives/image/image_page2.png": pv.PageVisual(True, "picture", "rule"),
             "bucket/s1/derivatives/image/image_page3.png": pv.PageVisual(False, "text", "model"),
         }
         assert len(asked) == 2
@@ -244,6 +245,9 @@ class TestClassifyPages:
             "visual": 1,
             "text": 2,
             "skipped": 0,
+            "not_run": 0,
+            "aborted": False,
+            "stopped": False,
         }
         # The image of a rule page is never downloaded.
         assert "bucket/s1/derivatives/image/image_page2.png" not in storage.fetched
@@ -291,14 +295,14 @@ class TestClassifyPages:
         assert results == {} and stats["failed"] == 1
         ask.assert_not_called()
 
-    def test_a_page_without_a_text_record_is_visual_by_rule(self):
+    def test_a_page_without_a_text_record_is_asked_with_no_text(self):
         derivatives = {"image": _records(1)}
-        ask = MagicMock()
+        ask = MagicMock(return_value=pv.PageVisual(False, "text", "model"))
 
         results, _ = pv.classify_pages(derivatives, FakeStorage({}), ask)
 
-        assert list(results.values()) == [pv.PageVisual(True, "little_text", "rule")]
-        ask.assert_not_called()
+        assert list(results.values()) == [pv.PageVisual(False, "text", "model")]
+        assert ask.call_args[0][2] == ""
 
     def test_each_page_sees_the_callers_context(self):
         """The model call needs the task's billing and key-cache context."""
@@ -396,7 +400,29 @@ class TestKbOptions:
         [
             ({"page_visuals": None}, None),
             ({"page_visuals": {}}, None),
-            ({"page_visuals": {"model": "m", "reasoning_effort": "low"}}, None),
+            ({"page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"}}, None),
+            ({"page_visuals": {"model": "lyceum/z-ai/glm-5.3-flash"}}, None),
+            (
+                {"page_visuals": {"model": "lyceum/z-ai/glm-5.3"}},
+                (
+                    "retrieval_config.page_visuals.model must be a vision model from "
+                    "PAGE_VISUAL_MODEL's choices"
+                ),
+            ),
+            (
+                {"page_visuals": {"model": "no-such-model"}},
+                (
+                    "retrieval_config.page_visuals.model must be a vision model from "
+                    "PAGE_VISUAL_MODEL's choices"
+                ),
+            ),
+            (
+                {"page_visuals": {"reasoning_effort": "lowest"}},
+                (
+                    "retrieval_config.page_visuals.reasoning_effort must be one of: "
+                    "none, minimal, low, medium, high"
+                ),
+            ),
             ({"page_visuals": "m"}, "retrieval_config.page_visuals must be an object"),
             (
                 {"page_visuals": {"model": 3}},
@@ -467,3 +493,55 @@ class TestIndexingHook:
         monkeypatch.setattr(task_mod.classify_source_page_visuals, "delay", boom)
 
         _dispatch_page_visuals({"retrieval_config": {"context_mode": "auto"}}, "kb-1", "src-1")
+
+
+class TestCircuitBreakerAndBatches:
+    def test_classification_stops_after_consecutive_failures(self):
+        derivatives = {"image": _records(30), "page_text": _texts(30)}
+        storage = FakeStorage({p: LONG_TEXT for p in range(1, 31)})
+        ask = MagicMock(return_value=None)
+
+        results, stats = pv.classify_pages(
+            derivatives, storage, ask, concurrency=1, max_consecutive_failures=5
+        )
+
+        assert results == {}
+        assert ask.call_count == 5
+        assert stats["aborted"] is True
+        assert stats["failed"] == 5 and stats["not_run"] == 25
+
+    def test_a_success_resets_the_failure_count(self):
+        derivatives = {"image": _records(12), "page_text": _texts(12)}
+        storage = FakeStorage({p: LONG_TEXT for p in range(1, 13)})
+        outcomes = iter([None, None, None, None, pv.PageVisual(False, "text", "model")] * 3)
+        ask = MagicMock(side_effect=lambda *a: next(outcomes))
+
+        _, stats = pv.classify_pages(
+            derivatives, storage, ask, concurrency=1, max_consecutive_failures=5
+        )
+
+        assert stats["aborted"] is False and ask.call_count == 12
+
+    def test_results_are_handed_over_batch_by_batch(self):
+        derivatives = {"image": _records(7), "page_text": _texts(7)}
+        storage = FakeStorage({p: LONG_TEXT for p in range(1, 8)})
+        ask = MagicMock(return_value=pv.PageVisual(False, "text", "model"))
+        batches = []
+
+        pv.classify_pages(
+            derivatives, storage, ask, batch_size=3, on_batch=lambda r: batches.append(len(r))
+        )
+
+        assert batches == [3, 3, 1]
+
+    def test_a_batch_callback_can_stop_the_run(self):
+        derivatives = {"image": _records(7), "page_text": _texts(7)}
+        storage = FakeStorage({p: LONG_TEXT for p in range(1, 8)})
+        ask = MagicMock(return_value=pv.PageVisual(False, "text", "model"))
+
+        _, stats = pv.classify_pages(
+            derivatives, storage, ask, batch_size=3, on_batch=lambda r: False
+        )
+
+        assert ask.call_count == 3
+        assert stats["stopped"] is True and stats["not_run"] == 4

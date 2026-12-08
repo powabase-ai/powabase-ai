@@ -225,3 +225,86 @@ def test_image_mode_is_unchanged_by_a_text_page():
     )
 
     assert diag["pages_without_image"] == [{"index": 0, "page": 1}]
+
+
+# ------------------------------------------------- review fixes (#146 review)
+
+
+def _no_texts(source_id, pages):
+    return {}
+
+
+class TestNothingIsDropped:
+    def test_text_pages_without_page_texts_fall_back_to_the_hit_text(self, caplog):
+        """I1: a mixed hit whose text pages' texts cannot be loaded."""
+        rec = Recorder()
+        options = PageCitations(
+            knowledge_base_ids=frozenset({KB}),
+            register_page=rec.register_page,
+            register_item=rec.register_item,
+            load_page_texts=_no_texts,
+        )
+        with caplog.at_level("WARNING"):
+            blocks, _ = format_items_as_context(
+                [_hit("n1", [1, 2, 3])],
+                max_tokens=64000,
+                per_kb_context_mode={KB: "auto"},
+                source_image_map={SRC: _images([2])},
+                labels=[None],
+                page_citations=options,
+            )
+
+        assert _txt(f"[1] {NAME}, PDF page 2") in blocks
+        assert any(t.endswith("\n  body of n1") for t in _texts(blocks))
+        assert rec.items == ["n1"]
+        assert "page texts" in caplog.text
+
+    def test_a_pageless_hit_is_shown_as_text_with_page_citations(self):
+        """I2: a hit without page metadata (a full document) keeps its text."""
+        rec = Recorder()
+        blocks, _ = _auto_pages([_hit("d1", None)], {SRC: _images([1, 2])}, rec)
+
+        assert not any(b["type"] == "image_url" for b in blocks)
+        assert any(t.endswith("\n  body of d1") for t in _texts(blocks))
+
+    @pytest.mark.parametrize("group_by_document", [True, False])
+    def test_a_pageless_hit_is_shown_as_text_with_item_citations(self, group_by_document):
+        blocks, _ = _auto_items(
+            [_hit("d1", None), _hit("c1", [1], score=0.5)],
+            {SRC: _images([1])},
+            group_by_document=group_by_document,
+        )
+
+        assert any("body of d1" in t for t in _texts(blocks))
+        assert sum(1 for b in blocks if b["type"] == "image_url") == 1
+
+    def test_a_flagged_page_whose_image_failed_is_reported(self):
+        """The caller lists a flagged page whose download failed without content."""
+        rec = Recorder()
+        failed = [{"page": 2, "content": None, "format": "png"}]
+        _, diag = _auto_pages([_hit("n1", [1, 2])], {SRC: [*_images([1]), *failed]}, rec)
+
+        assert diag["pages_without_image"] == [{"index": 0, "page": 2}]
+        assert rec.pages == [("n1", 1), ("n1", 2)]  # page 2 still shown, by its text
+
+    def test_a_failed_flagged_image_is_not_budgeted_in_item_mode(self):
+        failed = [{"page": 2, "content": None, "format": "png"}]
+        blocks, _ = _auto_items([_hit("c1", [1, 2])], {SRC: [*_images([1]), *failed]})
+
+        assert sum(1 for b in blocks if b["type"] == "image_url") == 1
+        assert any(t.endswith("\n  body of c1") for t in _texts(blocks))
+
+
+class TestDiagnostics:
+    def test_an_auto_search_reports_auto(self):
+        _, diag = _auto_items([_hit("c1", [1])], {SRC: _images([1])})
+        assert diag["context_mode"] == "auto"
+
+    def test_a_mixed_search_reports_image(self):
+        _, diag = format_items_as_context(
+            [_hit("c1", [1])],
+            max_tokens=64000,
+            per_kb_context_mode={KB: "auto", "other": "image"},
+            source_image_map={SRC: _images([1])},
+        )
+        assert diag["context_mode"] == "image"
