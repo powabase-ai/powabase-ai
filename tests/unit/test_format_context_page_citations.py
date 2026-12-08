@@ -300,9 +300,10 @@ class TestImageMode:
         ]
 
     def test_a_fallback_that_does_not_fit_either_registers_nothing(self):
+        # Neither the page text nor the hit's own text fits the text budget.
         rec = Recorder()
         blocks, diag = _image_run(
-            [_hit("n1", [1])],
+            [_hit("n1", [1], text="z" * 4000)],
             {SRC: _images([1])},
             rec,
             page_texts={SRC: {1: "x" * 4000}},
@@ -420,7 +421,10 @@ class TestTextMode:
         rec = Recorder()
         texts = {SRC: {1: "short", 2: "y" * 4000}}
         context, diag = _text_run(
-            [_hit("c1", [1]), _hit("c2", [2], score=0.8)], rec, page_texts=texts, max_tokens=60
+            [_hit("c1", [1]), _hit("c2", [2], score=0.8, text="z" * 4000)],
+            rec,
+            page_texts=texts,
+            max_tokens=60,
         )
 
         assert rec.pages == [("c1", 1)]
@@ -450,3 +454,70 @@ class TestTextMode:
         context, _ = _text_run([_hit("c1", [3])], rec)
 
         assert PAGE_CITATION_NOTE not in context
+
+
+# Twelve pages of about 1000 tokens each: more than the budgets below.
+BIG_PAGES = {SRC: {p: "w" * 4000 for p in range(1, 13)}}
+
+
+class TestFallbacksWithinTheBudget:
+    """Page texts can hold far more than the hit; when they do not fit, the
+    hit's own (shorter) text under its item label is shown instead, rather
+    than ending the context there."""
+
+    def test_text_mode_falls_back_to_the_item_label(self):
+        rec = Recorder()
+        items = [_hit("big", list(range(1, 13))), _hit("small", [20], score=0.5, source_id="s2")]
+        context, diag = _text_run(
+            items, rec, page_texts={**BIG_PAGES, "s2": {20: "page twenty"}}, max_tokens=8000
+        )
+
+        assert "  [1] [Section: Terms | Pages: 1-12]\n  body of big" in context
+        assert f"[2] {NAME}, PDF page 20\npage twenty" in context
+        assert diag["items_included"] == 2
+        assert rec.items == ["big"]
+        assert rec.pages == [("small", 20)]
+
+    def test_image_mode_overflow_falls_back_to_the_item_label(self):
+        rec = Recorder()
+        pages = list(range(1, 13))
+        blocks, diag = _image_run(
+            [_hit("big", pages)],
+            {SRC: _images(pages)},
+            rec,
+            page_texts=BIG_PAGES,
+            max_tokens=8000,
+        )
+
+        assert _txt(f"  [1] [Section: Terms | Pages: 1-12] {LEFT_OUT}\n  body of big") in blocks
+        assert diag["items_included_as_text"] == 1
+        assert rec.pages == []
+
+    def test_no_image_text_mode_hit_falls_back_in_image_output(self):
+        rec = Recorder()
+        blocks, diag = format_items_as_context(
+            [_hit("big", list(range(1, 13)))],
+            max_tokens=8000,
+            overflow_text_max_tokens=0,
+            per_kb_context_mode={KB: "text", KB_ITEM: "image"},
+            source_image_map={"other": _images([1], source_id="other")},
+            labels=[None],
+            page_citations=rec.options(BIG_PAGES),
+        )
+
+        assert _txt("  [1] [Section: Terms | Pages: 1-12]\n  body of big") in blocks
+        assert diag["items_included"] == 1
+
+
+class TestShownAboveOnlyPointsAtPageUnits:
+    def test_a_page_seen_only_in_an_item_block_is_shown_as_a_page(self):
+        rec = Recorder()
+        # c1 lacks page 4's text, so it is shown by its item label.
+        texts = {SRC: {3: "page three"}}
+        context, _ = _text_run(
+            [_hit("c1", [3, 4]), _hit("c2", [3], score=0.8)], rec, page_texts=texts
+        )
+
+        assert "  [1] [Section: Terms | Pages: 3-4]\n  body of c1" in context
+        assert f"[2] {NAME}, PDF page 3\npage three" in context
+        assert "(shown above)" not in context

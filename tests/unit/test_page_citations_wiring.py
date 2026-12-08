@@ -137,7 +137,10 @@ class TestKnowledgeBaseConfig:
     def test_known_values_are_accepted(self, value):
         assert _config_shape_error({"retrieval_config": {"citation_granularity": value}}) is None
 
-    @pytest.mark.parametrize("value", ["pages", "PAGE", "", None, 1, True, ["page"]])
+    def test_null_means_absent(self):
+        assert _config_shape_error({"retrieval_config": {"citation_granularity": None}}) is None
+
+    @pytest.mark.parametrize("value", ["pages", "PAGE", "", 1, True, ["page"]])
     def test_other_values_are_rejected(self, value):
         error = _config_shape_error({"retrieval_config": {"citation_granularity": value}})
 
@@ -377,6 +380,20 @@ class TestResolvePageTexts:
 
         assert texts == {SRC: {3: "text at b/p3.txt", 4: "text at b/p4.txt"}}
         assert sorted(storage.downloads) == ["b/p3.txt", "b/p4.txt"]
+
+    def test_a_hit_spanning_too_many_pages_loads_no_page_text(self, monkeypatch):
+        storage = _Storage()
+        monkeypatch.setattr(ch, "get_storage", lambda: storage)
+        limit = ch.PAGE_TEXT_MAX_PAGES_PER_HIT
+        chapter = _item("chapter", range(1, limit + 2))
+        section = _item("section", (2,))
+
+        texts = ch._resolve_page_texts(
+            self._session(self._derivs(range(1, limit + 2))), [chapter, section]
+        )
+
+        assert texts == {SRC: {2: "text at b/p2.txt"}}
+        assert storage.downloads == ["b/p2.txt"]
 
     def test_a_failed_download_leaves_that_page_out(self, monkeypatch):
         monkeypatch.setattr(ch, "get_storage", lambda: _Storage(fail={"b/p4.txt"}))
