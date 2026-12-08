@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/powabase-ai/powabase-ai/compare/v0.20.0...v0.21.0) (2026-12-08)
+
+
+### Features
+
+* auto context mode, which sends a page image only when the page needs it ([#146](https://github.com/powabase-ai/powabase-ai/issues/146)) ([9580f6b](https://github.com/powabase-ai/powabase-ai/commit/9580f6b250e1aff4a685e88de146d8e98bd8a5d5))
+
+
+### Bug Fixes
+
+* **deps:** bump powabase-agentic to 0.11.1 ([#148](https://github.com/powabase-ai/powabase-ai/issues/148)) ([332cff1](https://github.com/powabase-ai/powabase-ai/commit/332cff1d4b858db7743f23554efec18c6bc35dd1))
+
 ## [0.20.0](https://github.com/powabase-ai/powabase-ai/compare/v0.19.0...v0.20.0) (2026-12-08)
 
 
