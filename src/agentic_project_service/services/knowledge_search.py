@@ -2815,7 +2815,9 @@ def format_items_as_context(
         suffix = f" {note}" if note else ""
         return _item_piece(
             lambda k: f"  [{k}]{ann}{suffix}\n  {item.text}",
-            marks_seen=sorted(_pages_for_item(item)),
+            # The pages its "already shown" check reads, and no wider: a
+            # page range (start_page..end_page) would hide later hits' text.
+            marks_seen=item_pages,
         )
 
     def _estimate(pieces: list[_CitedText]) -> int:

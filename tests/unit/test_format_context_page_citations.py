@@ -521,3 +521,12 @@ class TestShownAboveOnlyPointsAtPageUnits:
         assert "  [1] [Section: Terms | Pages: 3-4]\n  body of c1" in context
         assert f"[2] {NAME}, PDF page 3\npage three" in context
         assert "(shown above)" not in context
+
+    def test_an_item_block_of_a_page_range_does_not_hide_later_hits(self):
+        rec = Recorder()
+        section = _hit("sec", None, start_page=1, end_page=5)
+        chunk = _hit("chunk", [3], score=0.8)
+        context, _ = _text_run([section, chunk], rec)
+
+        assert "  [2] [Section: Terms | Page: 3]\n  body of chunk" in context
+        assert "already shown" not in context
