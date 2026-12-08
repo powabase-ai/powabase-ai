@@ -258,19 +258,6 @@ class TestCitationInstructionNamesToolKeys:
         )
 
 
-class TestCitationInstructionNamesPdfPages:
-    """Page images are labelled with their PDF page; a scan may print another
-    number on the page, and the PDF page is the one a citation resolves to."""
-
-    def test_says_to_cite_the_pdf_page(self):
-        from agentic_project_service.services.citations import build_citation_instruction
-
-        instruction = build_citation_instruction()
-        assert "PDF page" in instruction
-        assert "printed" in instruction
-        assert "cite the PDF page" in instruction
-
-
 class TestScrubNul:
     """NUL characters leave the meta object before it is encoded, never after."""
 

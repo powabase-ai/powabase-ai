@@ -1,0 +1,502 @@
+"""Page-granularity citations from the config to the run's registry.
+
+``citation_granularity: "page"`` in a knowledge base's ``retrieval_config``
+(or a runtime entry) turns on one citation unit per PDF page shown for that
+knowledge base's hits. It needs the run's registry: ``execute_retrieval``
+turns it on only when it is given both ``register_items`` and
+``register_page``, which the knowledge_search tool passes when the run
+collects citations. Absent, ``"item"``, or without a registry, nothing
+changes.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+from agentic.knowledge.models import RetrievedItem
+
+from agentic_project_service.routes._runtime_kb import validate_runtime_knowledge_bases
+from agentic_project_service.routes.knowledge_bases import _config_shape_error
+from agentic_project_service.services import context_handler as ch
+from agentic_project_service.services import tool_registry
+from agentic_project_service.services.citation_registry import (
+    CitationRegistry,
+    citation_registry_var,
+    current_tool_call_id_var,
+    kb_chunk_unit_from_item,
+    kb_page_unit_from_item,
+)
+from agentic_project_service.services.citations import TEXT_EXCERPT_MAX_LEN
+from agentic_project_service.services.knowledge_search import PAGE_CITATION_NOTE
+
+KB = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+KB2 = "3f2504e0-4f89-11d3-9a0c-0305e82c3302"
+SRC = "6f2504e0-4f89-11d3-9a0c-0305e82c3301"
+
+
+def _item(item_id="c1", pages=(3, 4), *, kb=KB, source_id=SRC, text="chunk text", score=0.9):
+    return RetrievedItem(
+        item_id=item_id,
+        text=text,
+        score=score,
+        source_id=source_id,
+        knowledge_base_id=kb,
+        meta={"pages": list(pages), "source_name": "contract.pdf", "title": "Terms"},
+    )
+
+
+# ---------------------------------------------------------------- registry
+
+
+class TestPageUnit:
+    def test_meta_names_exactly_one_page(self):
+        unit = kb_page_unit_from_item(_item(), 4, "page four", tool_name="ks", call_id="c")
+
+        assert unit.kind == "kb_chunk"
+        assert unit.item_id == "c1"
+        assert unit.source_id == SRC
+        assert unit.source_name == "contract.pdf"
+        assert unit.knowledge_base_id == KB
+        assert unit.tool_name == "ks" and unit.call_id == "c"
+        assert unit.meta == {
+            "pages": [4],
+            "source_name": "contract.pdf",
+            "title": "Terms",
+            "page": 4,
+            "start_page": 4,
+            "end_page": 4,
+            "citation_granularity": "page",
+        }
+
+    def test_the_excerpt_is_the_start_of_the_page_text(self):
+        unit = kb_page_unit_from_item(_item(), 4, "p" * 1000, tool_name=None, call_id=None)
+
+        assert unit.text_excerpt == "p" * TEXT_EXCERPT_MAX_LEN
+
+    def test_without_page_text_the_excerpt_is_the_hit_text(self):
+        unit = kb_page_unit_from_item(_item(), 4, None, tool_name=None, call_id=None)
+
+        assert unit.text_excerpt == "chunk text"
+
+    def test_the_item_meta_is_not_mutated(self):
+        item = _item()
+        kb_page_unit_from_item(item, 4, None, tool_name=None, call_id=None)
+
+        assert item.meta["pages"] == [3, 4]
+        assert "page" not in item.meta
+
+
+class TestRegisterPage:
+    def _unit(self, page, source_id=SRC, item_id="c1"):
+        return kb_page_unit_from_item(
+            _item(item_id, source_id=source_id), page, None, tool_name=None, call_id=None
+        )
+
+    def test_the_same_page_gets_the_same_key_and_one_event(self):
+        events = []
+        registry = CitationRegistry(on_register=events.append)
+
+        first = registry.register_page(self._unit(4))
+        again = registry.register_page(self._unit(4, item_id="c2"))
+
+        assert first == again == 1
+        assert len(registry) == 1
+        assert [e["key"] for e in events] == [1]
+        assert registry.citation_map()["1"]["item_id"] == "c1"
+
+    def test_other_pages_and_sources_get_new_keys(self):
+        registry = CitationRegistry()
+        other = "6f2504e0-4f89-11d3-9a0c-0305e82c3399"
+
+        keys = [
+            registry.register_page(self._unit(4)),
+            registry.register_page(self._unit(5)),
+            registry.register_page(self._unit(4, source_id=other)),
+        ]
+
+        assert keys == [1, 2, 3]
+
+    def test_page_keys_continue_the_run_numbering(self):
+        registry = CitationRegistry()
+        registry.register(kb_chunk_unit_from_item(_item(), tool_name=None, call_id=None))
+
+        assert registry.register_page(self._unit(4)) == 2
+
+    def test_a_unit_without_a_page_is_refused(self):
+        registry = CitationRegistry()
+        with pytest.raises(ValueError):
+            registry.register_page(kb_chunk_unit_from_item(_item(), tool_name=None, call_id=None))
+
+
+# ----------------------------------------------------------- validation
+
+
+class TestKnowledgeBaseConfig:
+    @pytest.mark.parametrize("value", ["item", "page"])
+    def test_known_values_are_accepted(self, value):
+        assert _config_shape_error({"retrieval_config": {"citation_granularity": value}}) is None
+
+    @pytest.mark.parametrize("value", ["pages", "PAGE", "", None, 1, True, ["page"]])
+    def test_other_values_are_rejected(self, value):
+        error = _config_shape_error({"retrieval_config": {"citation_granularity": value}})
+
+        assert error == 'retrieval_config.citation_granularity must be "item" or "page"'
+
+
+def _db_returning_ids(ids):
+    db = MagicMock()
+    db.execute.return_value = [(i,) for i in ids]
+    return db
+
+
+class TestRuntimeEntry:
+    @pytest.mark.parametrize("value", ["item", "page"])
+    def test_known_values_are_accepted_and_kept(self, value):
+        configs, err = validate_runtime_knowledge_bases(
+            {"runtime_knowledge_bases": [{"id": KB, "citation_granularity": value}]},
+            _db_returning_ids([KB]),
+        )
+
+        assert err is None
+        assert configs[0]["citation_granularity"] == value
+
+    @pytest.mark.parametrize("value", ["pages", "PAGE", "", 1, True, ["page"], {}])
+    def test_other_values_are_rejected(self, value):
+        _, err = validate_runtime_knowledge_bases(
+            {"runtime_knowledge_bases": [{"id": KB, "citation_granularity": value}]},
+            _db_returning_ids([KB]),
+        )
+
+        assert err == f"invalid citation_granularity: {value!r}"
+
+    def test_null_means_absent(self):
+        configs, err = validate_runtime_knowledge_bases(
+            {"runtime_knowledge_bases": [{"id": KB, "citation_granularity": None}]},
+            _db_returning_ids([KB]),
+        )
+
+        assert err is None
+        assert "citation_granularity" not in configs[0]
+
+    def test_strip_removes_the_reserved_key_from_caller_input(self):
+        configs = [{"id": KB, ch.RUNTIME_CITATION_GRANULARITY_KEY: "page", "top_k": 3}]
+
+        assert ch.strip_reserved_kb_keys(configs) == [{"id": KB, "top_k": 3}]
+
+
+# ------------------------------------------------------- execute_retrieval
+
+
+@pytest.fixture
+def retrieval(monkeypatch):
+    """execute_retrieval over stubbed search, images and page texts."""
+    state: dict = {"items": [_item()], "page_text_calls": []}
+    settings = {
+        "KB_DEFAULT_TOP_K": 5,
+        "KB_DEFAULT_MAX_CONTEXT_TOKENS": 64000,
+        "DEFAULT_IMAGE_DELIVERY": "base64",
+    }
+    monkeypatch.setattr(ch, "get_setting", lambda key: settings.get(key, 16000))
+    monkeypatch.setattr(
+        ch,
+        "search_knowledge_base",
+        lambda **kw: [i for i in state["items"] if i.knowledge_base_id == kw["knowledge_base_id"]],
+    )
+    monkeypatch.setattr(
+        ch,
+        "_resolve_page_images",
+        lambda db, items, delivery_mode: {
+            SRC: [{"page": p, "content": f"b64-{p}", "format": "png"} for p in (3, 4)]
+        },
+    )
+
+    def fake_page_texts(db, items):
+        state["page_text_calls"].append([i.item_id for i in items])
+        return {SRC: {3: "page three", 4: "page four"}}
+
+    monkeypatch.setattr(ch, "_resolve_page_texts", fake_page_texts)
+
+    def run(stored: dict[str, dict], configs=None, *, with_registry=True, register_page=True):
+        session = MagicMock()
+        session.execute.return_value.fetchall.return_value = [
+            (kb, kb, {}, cfg) for kb, cfg in stored.items()
+        ]
+        session.execute.return_value.fetchone.return_value = None
+        registry = CitationRegistry()
+        item_batches: list[list[str]] = []
+
+        def register_items(items):
+            item_batches.append([i.item_id for i in items])
+            return registry.register_many(
+                kb_chunk_unit_from_item(i, tool_name=None, call_id=None) for i in items
+            )
+
+        def register_page_cb(item, page, page_text):
+            return registry.register_page(
+                kb_page_unit_from_item(item, page, page_text, tool_name=None, call_id=None)
+            )
+
+        out = ch.execute_retrieval(
+            db_session=session,
+            query="q",
+            knowledge_base_configs=configs or [{"id": kb} for kb in stored],
+            register_items=register_items if with_registry else None,
+            register_page=register_page_cb if with_registry and register_page else None,
+        )
+        return out, registry, item_batches
+
+    state["run"] = run
+    return state
+
+
+def _entries(out):
+    return [i for i in out["retrieved_context"] if i.get("_type") != "retrieval_diagnostics"]
+
+
+class TestExecuteRetrieval:
+    def test_page_granularity_registers_one_unit_per_shown_page(self, retrieval):
+        out, registry, batches = retrieval["run"]({KB: {"citation_granularity": "page"}})
+
+        assert out["formatted_context"] == (
+            '--- Document: "contract.pdf" ---\n\n'
+            "[1] contract.pdf, PDF page 3\npage three\n\n"
+            "[2] contract.pdf, PDF page 4\npage four\n\n"
+            f"{PAGE_CITATION_NOTE}"
+        )
+        assert batches == []
+        assert [u["meta"]["page"] for u in registry.citation_map().values()] == [3, 4]
+        assert retrieval["page_text_calls"] == [["c1"]]
+
+    def test_page_granularity_in_image_mode(self, retrieval):
+        out, registry, _ = retrieval["run"](
+            {KB: {"citation_granularity": "page", "context_mode": "image"}}
+        )
+
+        texts = [b.get("text") for b in out["formatted_context"]]
+        assert texts[1] == "[1] contract.pdf, PDF page 3"
+        assert out["formatted_context"][2]["type"] == "image_url"
+        assert registry.citation_map()["1"]["text_excerpt"] == "page three"
+
+    def test_retrieved_context_records_the_page_keys(self, retrieval):
+        out, _, _ = retrieval["run"]({KB: {"citation_granularity": "page"}})
+
+        entry = _entries(out)[0]
+        assert entry["page_citation_keys"] == [{"page": 3, "key": 1}, {"page": 4, "key": 2}]
+        assert "citation_key" not in entry
+
+    @pytest.mark.parametrize("stored", [{}, {"citation_granularity": "item"}])
+    def test_item_granularity_registers_every_hit_up_front(self, retrieval, stored):
+        retrieval["items"] = [_item("c1"), _item("c2", (9,), score=0.5)]
+        out, _, batches = retrieval["run"]({KB: stored})
+
+        assert batches == [["c1", "c2"]]
+        assert "[1] [Section: Terms | Pages: 3-4]" in out["formatted_context"]
+        assert [e["citation_key"] for e in _entries(out)] == [1, 2]
+        assert retrieval["page_text_calls"] == []
+        assert "page_citation_keys" not in _entries(out)[0]
+
+    def test_without_a_registry_page_granularity_is_inert(self, retrieval):
+        out, _, _ = retrieval["run"]({KB: {"citation_granularity": "page"}}, with_registry=False)
+
+        assert "[1] [Section: Terms | Pages: 3-4]" in out["formatted_context"]
+        assert "PDF page" not in out["formatted_context"]
+        assert retrieval["page_text_calls"] == []
+
+    def test_without_a_page_callback_page_granularity_is_inert(self, retrieval):
+        out, _, batches = retrieval["run"](
+            {KB: {"citation_granularity": "page"}}, register_page=False
+        )
+
+        assert batches == [["c1"]]
+        assert "PDF page" not in out["formatted_context"]
+
+    def test_only_item_granularity_hits_are_registered_up_front(self, retrieval):
+        retrieval["items"] = [_item("c1"), _item("x1", (1,), kb=KB2, source_id=None, score=0.5)]
+        out, registry, batches = retrieval["run"]({KB: {"citation_granularity": "page"}, KB2: {}})
+
+        assert batches == [["x1"]]
+        assert registry.citation_map()["1"]["item_id"] == "x1"
+        assert "  [1] [Section: Terms | Page: 1]" in out["formatted_context"]
+        assert "[2] contract.pdf, PDF page 3" in out["formatted_context"]
+        assert [e.get("citation_key") for e in _entries(out)] == [None, 1]
+
+    def test_a_runtime_override_turns_page_granularity_on(self, retrieval):
+        out, _, batches = retrieval["run"](
+            {KB: {}}, [{"id": KB, ch.RUNTIME_CITATION_GRANULARITY_KEY: "page"}]
+        )
+
+        assert batches == []
+        assert "[1] contract.pdf, PDF page 3" in out["formatted_context"]
+
+    def test_a_runtime_override_turns_page_granularity_off(self, retrieval):
+        out, _, batches = retrieval["run"](
+            {KB: {"citation_granularity": "page"}},
+            [{"id": KB, ch.RUNTIME_CITATION_GRANULARITY_KEY: "item"}],
+        )
+
+        assert batches == [["c1"]]
+        assert "PDF page" not in out["formatted_context"]
+
+    def test_an_unknown_stored_value_means_item(self, retrieval):
+        out, _, batches = retrieval["run"]({KB: {"citation_granularity": "chapter"}})
+
+        assert batches == [["c1"]]
+        assert "PDF page" not in out["formatted_context"]
+
+
+# ------------------------------------------------------------ page texts
+
+
+class _Storage:
+    def __init__(self, fail: set[str] | None = None):
+        self.fail = fail or set()
+        self.downloads: list[str] = []
+
+    def download_from_path(self, path):
+        self.downloads.append(path)
+        if path in self.fail:
+            raise RuntimeError("gone")
+        return f"text at {path}".encode()
+
+
+class TestResolvePageTexts:
+    def _session(self, derivatives):
+        session = MagicMock()
+        session.execute.return_value.fetchall.return_value = [(SRC, derivatives)]
+        return session
+
+    def _derivs(self, pages):
+        return {"page_text": [{"page": p, "storage_path": f"b/p{p}.txt"} for p in pages]}
+
+    def test_only_the_pages_of_the_hits_are_downloaded(self, monkeypatch):
+        storage = _Storage()
+        monkeypatch.setattr(ch, "get_storage", lambda: storage)
+
+        texts = ch._resolve_page_texts(self._session(self._derivs([1, 2, 3, 4])), [_item()])
+
+        assert texts == {SRC: {3: "text at b/p3.txt", 4: "text at b/p4.txt"}}
+        assert sorted(storage.downloads) == ["b/p3.txt", "b/p4.txt"]
+
+    def test_a_failed_download_leaves_that_page_out(self, monkeypatch):
+        monkeypatch.setattr(ch, "get_storage", lambda: _Storage(fail={"b/p4.txt"}))
+
+        texts = ch._resolve_page_texts(self._session(self._derivs([3, 4])), [_item()])
+
+        assert texts == {SRC: {3: "text at b/p3.txt"}}
+
+    def test_a_source_without_page_texts_is_absent(self, monkeypatch):
+        monkeypatch.setattr(ch, "get_storage", lambda: _Storage())
+
+        assert ch._resolve_page_texts(self._session({"image": []}), [_item()]) == {}
+
+    def test_no_items_no_query(self):
+        session = MagicMock()
+
+        assert ch._resolve_page_texts(session, []) == {}
+        session.execute.assert_not_called()
+
+
+# ------------------------------------------------------------- tool build
+
+
+def _fake_kb(kb_id, retrieval_config=None):
+    kb = MagicMock()
+    kb.id = kb_id
+    kb.name = "Contracts"
+    kb.retrieval_config = retrieval_config or {}
+    kb.description = None
+    return kb
+
+
+class _Query:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def filter_by(self, **_):
+        return self
+
+    def filter(self, *_):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+@pytest.fixture
+def tool_env(monkeypatch):
+    class FakeAssignmentModel:
+        query = _Query([])
+
+    class FakeKBModel:
+        query = _Query([_fake_kb("kb-r")])
+        id = MagicMock()
+
+    monkeypatch.setattr(tool_registry, "AgentKnowledgeBase", FakeAssignmentModel)
+    monkeypatch.setattr(tool_registry, "KnowledgeBase", FakeKBModel)
+    monkeypatch.setattr(tool_registry, "_make_search_handler", lambda db: lambda **kw: "ctx")
+    monkeypatch.setattr(tool_registry, "get_setting", lambda key: 5)
+
+
+class TestToolBuild:
+    def test_a_runtime_granularity_reaches_the_tool_config(self, tool_env):
+        tool = tool_registry.build_kb_tools_for_agent(
+            "agent-1",
+            MagicMock(),
+            runtime_kb_configs=[{"id": "kb-r", "citation_granularity": "page"}],
+        )["knowledge_search"]
+
+        assert tool.knowledge_base_configs[0][ch.RUNTIME_CITATION_GRANULARITY_KEY] == "page"
+
+    def test_without_one_the_key_is_absent(self, tool_env):
+        tool = tool_registry.build_kb_tools_for_agent(
+            "agent-1", MagicMock(), runtime_kb_configs=[{"id": "kb-r"}]
+        )["knowledge_search"]
+
+        assert ch.RUNTIME_CITATION_GRANULARITY_KEY not in tool.knowledge_base_configs[0]
+
+
+class TestSearchHandler:
+    def _run(self, fake_create):
+        with (
+            patch.object(tool_registry, "_get_flask_app", return_value=None),
+            patch.object(tool_registry, "Session"),
+            patch.object(tool_registry, "create_and_execute", side_effect=fake_create),
+        ):
+            handler = tool_registry._make_search_handler(MagicMock(name="db"))
+            handler(query="q", kb_configs=[{"id": KB}], max_tokens=100, session_history=None)
+
+    def test_the_page_callback_registers_page_units_for_this_call(self):
+        registry = CitationRegistry()
+        keys: list[int] = []
+
+        def fake_create(**kwargs):
+            register_page = kwargs["register_page"]
+            keys.append(register_page(_item(), 3, "page three"))
+            keys.append(register_page(_item("c2"), 3, "page three"))
+            return "handler-1", {"formatted_context": "ctx", "errors": []}
+
+        reg_token = citation_registry_var.set(registry)
+        call_token = current_tool_call_id_var.set("call_7")
+        try:
+            self._run(fake_create)
+        finally:
+            current_tool_call_id_var.reset(call_token)
+            citation_registry_var.reset(reg_token)
+
+        assert keys == [1, 1]
+        unit = registry.citation_map()["1"]
+        assert unit["tool_name"] == "knowledge_search"
+        assert unit["call_id"] == "call_7"
+        assert unit["meta"]["page"] == 3
+        assert unit["text_excerpt"] == "page three"
+
+    def test_without_a_registry_no_page_callback_is_passed(self):
+        passed: list = []
+
+        def fake_create(**kwargs):
+            passed.append(kwargs["register_page"])
+            return "handler-1", {"formatted_context": "ctx", "errors": []}
+
+        self._run(fake_create)
+        assert passed == [None]

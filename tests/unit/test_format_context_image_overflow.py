@@ -78,11 +78,9 @@ class TestEverythingFits:
         assert blocks == [
             {"type": "text", "text": '--- Document: "report-1.pdf" ---'},
             {"type": "text", "text": "  [1] [Page: 3]"},
-            {"type": "text", "text": "PDF page 3:"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,b64-src-1-3"}},
             {"type": "text", "text": '--- Document: "report-2.pdf" ---'},
             {"type": "text", "text": "  [2] [Page: 7]"},
-            {"type": "text", "text": "PDF page 7:"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,b64-src-2-7"}},
         ]
         assert diag["items_included"] == 2
@@ -95,10 +93,8 @@ class TestEverythingFits:
 
         assert blocks == [
             {"type": "text", "text": "[1] (Source: src-1) [Document: report-1.pdf | Page: 3]"},
-            {"type": "text", "text": "PDF page 3:"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,b64-src-1-3"}},
             {"type": "text", "text": "[2] (Source: src-2) [Document: report-2.pdf | Page: 7]"},
-            {"type": "text", "text": "PDF page 7:"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,b64-src-2-7"}},
         ]
         assert diag["items_dropped"] == 0

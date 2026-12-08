@@ -1,0 +1,1641 @@
+{
+ "image_flat": {
+  "context": [
+   {
+    "text": "[1] (Source: src-a) [Document: manual.pdf | Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[2] (Source: src-a) (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[3] (Source: src-a)",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[4] (Source: src-b) [Document: b.pdf | Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[5] (Source: src-c) [Document: c.pdf | Page: 5]\nbody of n5",
+    "type": "text"
+   },
+   {
+    "text": "[6] (Source: src-t) [Document: t.pdf | Page: 2]\nbody of t1",
+    "type": "text"
+   },
+   {
+    "text": "[7] (Source: src-t) [Document: t.pdf | Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[8] (Source: src-a)\n1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "[9] (Source: src-d) [Document: d.pdf]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[10] (Source: src-a) [Page: 300]\n",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7119,
+   "format_mode": "flat",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_flat_no_content": {
+  "context": [
+   {
+    "text": "[1] (Source: src-a) [Document: manual.pdf | Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "text": "[2] (Source: src-a)\nbody of n2",
+    "type": "text"
+   },
+   {
+    "text": "[3] (Source: src-a)\nbody of n3",
+    "type": "text"
+   },
+   {
+    "text": "[4] (Source: src-b) [Document: b.pdf | Page: 1]\nbody of n4",
+    "type": "text"
+   },
+   {
+    "text": "[5] (Source: src-c) [Document: c.pdf | Page: 5]\nbody of n5",
+    "type": "text"
+   },
+   {
+    "text": "[6] (Source: src-t) [Document: t.pdf | Page: 2]\nbody of t1",
+    "type": "text"
+   },
+   {
+    "text": "[7] (Source: src-t) [Document: t.pdf | Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[8] (Source: src-a)\n1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "[9] (Source: src-d) [Document: d.pdf]\nbody of n6",
+    "type": "text"
+   },
+   {
+    "text": "[10] (Source: src-a) [Page: 300]\n",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 1123,
+   "format_mode": "flat",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_flat_no_source_info": {
+  "context": [
+   {
+    "text": "[1] (Source: src-a) [Document: manual.pdf | Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[2] (Source: src-a) (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[3] (Source: src-a)",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[4] (Source: src-b) [Document: b.pdf | Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[5] (Source: src-c) [Document: c.pdf | Page: 5]\nbody of n5",
+    "type": "text"
+   },
+   {
+    "text": "[6] [Document: t.pdf | Page: 2]\nbody of t1",
+    "type": "text"
+   },
+   {
+    "text": "[7] [Document: t.pdf | Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[8] 1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "[9] (Source: src-d) [Document: d.pdf]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[10] (Source: src-a) [Page: 300]\n",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7107,
+   "format_mode": "flat",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_flat_overflow": {
+  "context": [
+   {
+    "text": "[1] (Source: src-a) [Document: manual.pdf | Section: Terms | Pages: 264-266] (text only: page image left out to fit the context budget)\nbody of n1",
+    "type": "text"
+   },
+   {
+    "text": "[2] (Source: src-a)",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "[3] (Source: src-a) (text only: page image left out to fit the context budget)\nbody of n3",
+    "type": "text"
+   },
+   {
+    "text": "[4] (Source: src-b) [Document: b.pdf | Page: 1] (text only: page image left out to fit the context budget)\nbody of n4",
+    "type": "text"
+   },
+   {
+    "text": "[5] (Source: src-c) [Document: c.pdf | Page: 5]\nbody of n5",
+    "type": "text"
+   },
+   {
+    "text": "[6] (Source: src-t) [Document: t.pdf | Page: 2]\nbody of t1",
+    "type": "text"
+   },
+   {
+    "text": "[7] (Source: src-t) [Document: t.pdf | Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[8] (Source: src-a)\n1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "[9] (Source: src-d) [Document: d.pdf] (text only: page image left out to fit the context budget)\nbody of n6",
+    "type": "text"
+   },
+   {
+    "text": "[10] (Source: src-a) [Page: 300]\n",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 2068,
+   "format_mode": "flat",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 4,
+   "overflow_text_token_limit": 2500,
+   "overflow_text_tokens_used": 113,
+   "token_limit": 2500,
+   "total_items": 10
+  }
+ },
+ "image_grouped": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7099,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_grouped_jpg": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/jpeg;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7099,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_grouped_labels": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [21] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [22] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [23]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [28] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [30] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [24] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [25] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [26] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [27] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [29]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7103,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_grouped_no_content": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-a"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2]",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9]\n  body of n6",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7095,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_grouped_no_overflow": {
+  "context": [
+   {
+    "text": "[10 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 0,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [],
+   "items_dropped": 10,
+   "items_included": 0,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 0,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 2500,
+   "total_items": 10
+  }
+ },
+ "image_grouped_overflow": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266] (text only: page image left out to fit the context budget)\n  body of n1",
+    "type": "text"
+   },
+   {
+    "text": "  [2]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [3] (text only: page image left out to fit the context budget)\n  body of n3",
+    "type": "text"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1] (text only: page image left out to fit the context budget)\n  body of n4",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9] (text only: page image left out to fit the context budget)\n  body of n6",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 2078,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 4,
+   "overflow_text_token_limit": 2500,
+   "overflow_text_tokens_used": 86,
+   "token_limit": 2500,
+   "total_items": 10
+  }
+ },
+ "image_grouped_overflow_capped": {
+  "context": [
+   {
+    "text": "[10 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 0,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [],
+   "items_dropped": 10,
+   "items_included": 0,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 8,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 2500,
+   "total_items": 10
+  }
+ },
+ "image_grouped_partial": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "[5 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 4046,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    7,
+    9
+   ],
+   "items_dropped": 5,
+   "items_included": 5,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 0,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 4200,
+   "total_items": 10
+  }
+ },
+ "image_grouped_partial_overflow": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1] (text only: page image left out to fit the context budget)\n  body of n4",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "[1 further search result was omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 4089,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9
+   ],
+   "items_dropped": 1,
+   "items_included": 9,
+   "items_included_as_text": 1,
+   "overflow_text_token_limit": 30,
+   "overflow_text_tokens_used": 21,
+   "token_limit": 4200,
+   "total_items": 10
+  }
+ },
+ "image_grouped_refs": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "data:image/png;base64,b64-src-d-2"
+    },
+    "type": "image_url"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7099,
+   "format_mode": "grouped",
+   "image_refs": [
+    {
+     "block_index": 2,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 3,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 4,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 7,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 12,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 20,
+     "format": "png",
+     "storage_path": "b/p.png"
+    },
+    {
+     "block_index": 21,
+     "format": "png",
+     "storage_path": "b/p.png"
+    }
+   ],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "image_grouped_tiny": {
+  "context": [
+   {
+    "text": "[10 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+    "type": "text"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 0,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [],
+   "items_dropped": 10,
+   "items_included": 0,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 5,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 5,
+   "total_items": 10
+  }
+ },
+ "image_grouped_url": {
+  "context": [
+   {
+    "text": "--- Document: \"manual.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [1] [Section: Terms | Pages: 264-266]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-a-264"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-a-265"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-a-266"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "  [3]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-a-267"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "  [8] [Document outline (section titles only)]\n  1 Terms\n2 Delivery",
+    "type": "text"
+   },
+   {
+    "text": "  [10] [Page: 300]\n  ",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"b.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [4] [Page: 1]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-b-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "text": "--- Document: \"c.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [5] [Page: 5]\n  body of n5",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"t.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [6] [Page: 2]\n  body of t1",
+    "type": "text"
+   },
+   {
+    "text": "  [7] [Page: 2] (content already shown above)",
+    "type": "text"
+   },
+   {
+    "text": "--- Document: \"d.pdf\" ---",
+    "type": "text"
+   },
+   {
+    "text": "  [9]",
+    "type": "text"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-d-1"
+    },
+    "type": "image_url"
+   },
+   {
+    "image_url": {
+     "url": "b64-src-d-2"
+    },
+    "type": "image_url"
+   }
+  ],
+  "diagnostics": {
+   "context_mode": "image",
+   "estimated_tokens_used": 7099,
+   "format_mode": "grouped",
+   "image_refs": [],
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "items_dropped": 0,
+   "items_included": 10,
+   "items_included_as_text": 0,
+   "overflow_text_token_limit": 16000,
+   "overflow_text_tokens_used": 0,
+   "token_limit": 64000,
+   "total_items": 10
+  }
+ },
+ "text_flat": {
+  "context": "[1] (Source: src-a) [Document: a.pdf | Section: Delivery | Pages: 3-4 | party: Seller]\nbody of c1\n\n[2] (Source: src-b) [Document: b.pdf | Page: 7]\nbody of c2\n\n[3] (Source: src-a) [Document: a.pdf | Section: Delivery | Page: 4] (content already shown above)\n\n[4] (Source: src-a) [Document: a.pdf | Page: 9]\nbody of c4\n\n[5] body of c5",
+  "diagnostics": {
+   "estimated_tokens_used": 79,
+   "format_mode": "flat",
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "items_dropped": 0,
+   "items_included": 5,
+   "token_limit": null,
+   "total_items": 5
+  }
+ },
+ "text_flat_budget": {
+  "context": "[5 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+  "diagnostics": {
+   "estimated_tokens_used": 0,
+   "format_mode": "flat",
+   "included_indices": [],
+   "items_dropped": 5,
+   "items_included": 0,
+   "token_limit": 20,
+   "total_items": 5
+  }
+ },
+ "text_flat_no_source_info": {
+  "context": "[1] [Document: a.pdf | Section: Delivery | Pages: 3-4 | party: Seller]\nbody of c1\n\n[2] [Document: b.pdf | Page: 7]\nbody of c2\n\n[3] [Document: a.pdf | Section: Delivery | Page: 4] (content already shown above)\n\n[4] [Document: a.pdf | Page: 9]\nbody of c4\n\n[5] body of c5",
+  "diagnostics": {
+   "estimated_tokens_used": 63,
+   "format_mode": "flat",
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "items_dropped": 0,
+   "items_included": 5,
+   "token_limit": null,
+   "total_items": 5
+  }
+ },
+ "text_grouped": {
+  "context": "--- Document: \"a.pdf\" ---\nDescription: A supply contract.\nparty: Seller\n\n  [1] [Section: Delivery | Pages: 3-4 | party: Seller]\n  body of c1\n\n  [3] [Section: Delivery | Page: 4] (content already shown above)\n\n  [4] [Page: 9]\n  body of c4\n\n--- Document: \"b.pdf\" ---\n\n  [2] [Page: 7]\n  body of c2\n\n--- Document: \"Unknown\" ---\n\n  [5]\n  body of c5",
+  "diagnostics": {
+   "estimated_tokens_used": 79,
+   "format_mode": "grouped",
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "items_dropped": 0,
+   "items_included": 5,
+   "token_limit": null,
+   "total_items": 5
+  }
+ },
+ "text_grouped_budget": {
+  "context": "--- Document: \"a.pdf\" ---\nDescription: A supply contract.\nparty: Seller\n\n[5 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+  "diagnostics": {
+   "estimated_tokens_used": 17,
+   "format_mode": "grouped",
+   "included_indices": [],
+   "items_dropped": 5,
+   "items_included": 0,
+   "token_limit": 30,
+   "total_items": 5
+  }
+ },
+ "text_grouped_citations": {
+  "context": "--- Document: \"a.pdf\" ---\nDescription: A supply contract.\nparty: Seller\n\n  [1] [Section: Delivery | Pages: 3-4 | party: Seller]\n  body of c1\n\n  [3] [Section: Delivery | Page: 4] (content already shown above)\n\n  [4] [Page: 9]\n  body of c4\n\n--- Document: \"b.pdf\" ---\n\n  [2] [Page: 7]\n  body of c2\n\n--- Document: \"Unknown\" ---\n\n  [5]\n  body of c5",
+  "diagnostics": {
+   "estimated_tokens_used": 79,
+   "format_mode": "grouped",
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "items_dropped": 0,
+   "items_included": 5,
+   "token_limit": 312,
+   "total_items": 5
+  }
+ },
+ "text_grouped_labels": {
+  "context": "--- Document: \"a.pdf\" ---\nDescription: A supply contract.\nparty: Seller\n\n  [11] [Section: Delivery | Pages: 3-4 | party: Seller]\n  body of c1\n\n  [13] [Section: Delivery | Page: 4] (content already shown above)\n\n  [14] [Page: 9]\n  body of c4\n\n--- Document: \"b.pdf\" ---\n\n  [12] [Page: 7]\n  body of c2\n\n--- Document: \"Unknown\" ---\n\n  [15]\n  body of c5",
+  "diagnostics": {
+   "estimated_tokens_used": 80,
+   "format_mode": "grouped",
+   "included_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "items_dropped": 0,
+   "items_included": 5,
+   "token_limit": null,
+   "total_items": 5
+  }
+ },
+ "text_grouped_partial": {
+  "context": "--- Document: \"a.pdf\" ---\nDescription: A supply contract.\nparty: Seller\n\n  [1] [Section: Delivery | Pages: 3-4 | party: Seller]\n  body of c1\n\n  [3] [Section: Delivery | Page: 4] (content already shown above)\n\n  [4] [Page: 9]\n  body of c4\n\n[2 further search results were omitted to stay within the context budget. To see them, refine the search with a narrower query or a filter.]",
+  "diagnostics": {
+   "estimated_tokens_used": 56,
+   "format_mode": "grouped",
+   "included_indices": [
+    0,
+    2,
+    3
+   ],
+   "items_dropped": 2,
+   "items_included": 3,
+   "token_limit": 60,
+   "total_items": 5
+  }
+ }
+}
