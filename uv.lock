@@ -2457,7 +2457,7 @@ wheels = [
 
 [[package]]
 name = "powabase-agentic"
-version = "0.11.0"
+version = "0.11.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -2482,9 +2482,9 @@ dependencies = [
     { name = "seaborn" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b1/36/a0a34dbfbe2b2a775fe4d6f0598e1d6b50c80592d981f4f6c17c87351c6f/powabase_agentic-0.11.0.tar.gz", hash = "sha256:c98a1849dfffb5b64871148f8bbfbffc033d8dd7c3f7c75f204db5a37e9f7cf2", size = 701577, upload-time = "2026-12-08T05:17:35.354Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/ce/107d4dff59d2e6a0c66924c7581a0ffd684ec286ca3d2e079e3877fcd93a/powabase_agentic-0.11.1.tar.gz", hash = "sha256:1b6fa25b0e278ed4865bb98ace096e0c01f6026b8407a087652339537174b7bc", size = 708306, upload-time = "2026-12-08T21:54:43.469Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/75/8f/2e3ba56a46d6ca4ff077337918a6579e19bb4d025ec98771cc0cb2e4fda5/powabase_agentic-0.11.0-py3-none-any.whl", hash = "sha256:3681783826745aa364faad751a607109f8035fa2502bf98f1aad533e00508fc4", size = 328897, upload-time = "2026-12-08T05:17:34.173Z" },
+    { url = "https://files.pythonhosted.org/packages/92/a0/7547d49719b0a75a3aeaaac6787c71f04d118481b32c1a2b56f6c775fd50/powabase_agentic-0.11.1-py3-none-any.whl", hash = "sha256:3683a12c9a615866cffe24086cdae4aff6fff3b8a345a77ae137d5b459a2a2f9", size = 331538, upload-time = "2026-12-08T21:54:41.956Z" },
 ]
 
 [package.optional-dependencies]
