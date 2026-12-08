@@ -246,6 +246,7 @@ class TestClassifyPages:
             "text": 2,
             "skipped": 0,
             "not_run": 0,
+            "failed_in_a_row": 0,
             "aborted": False,
             "stopped": False,
         }
@@ -545,3 +546,39 @@ class TestCircuitBreakerAndBatches:
 
         assert ask.call_count == 3
         assert stats["stopped"] is True and stats["not_run"] == 4
+
+
+class TestStreakAndTicks:
+    def test_the_stats_count_the_streak_that_stopped_the_run(self):
+        derivatives = {"image": _records(9), "page_text": _texts(9)}
+        storage = FakeStorage({p: LONG_TEXT for p in range(1, 10)})
+        outcomes = iter([None, None, pv.PageVisual(False, "text", "model")] + [None] * 6)
+        ask = MagicMock(side_effect=lambda *a: next(outcomes))
+
+        _, stats = pv.classify_pages(
+            derivatives, storage, ask, concurrency=1, max_consecutive_failures=5
+        )
+
+        assert stats["failed"] == 7 and stats["failed_in_a_row"] == 5
+
+    def test_a_tick_runs_while_a_slow_batch_is_classified(self):
+        import time
+
+        derivatives = {"image": _records(2), "page_text": _texts(2)}
+        storage = FakeStorage({1: LONG_TEXT, 2: LONG_TEXT})
+
+        def slow(*a):
+            time.sleep(0.3)
+            return pv.PageVisual(False, "text", "model")
+
+        ticks = []
+        pv.classify_pages(
+            derivatives,
+            storage,
+            slow,
+            concurrency=1,
+            on_tick=lambda: ticks.append(1),
+            tick_seconds=0.05,
+        )
+
+        assert len(ticks) >= 3

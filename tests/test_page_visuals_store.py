@@ -228,9 +228,23 @@ class TestRunClassification:
 
         assert task_mod.run_classification(sid)["status"] == "success"
 
-    def test_no_transaction_is_open_while_pages_are_classified(self, client, classify, monkeypatch):
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"context_mode": "auto"},
+            # With both set, no project setting is read before the commit: the
+            # settings cache is cold when the run reads its concurrency.
+            {
+                "context_mode": "auto",
+                "page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"},
+            },
+        ],
+    )
+    def test_no_transaction_is_open_while_pages_are_classified(
+        self, client, classify, monkeypatch, config
+    ):
         sid = _add_source()
-        kb = _add_kb({"context_mode": "auto"})
+        kb = _add_kb(config)
         real = task_mod.classify_pages
         seen = []
 
@@ -305,7 +319,66 @@ class TestRunClassification:
         status = task_mod.kb_page_visuals_status(kb)
         assert status["failed_sources"] == 1
         assert status["unclassified"] == n
-        assert "in a row" in status["last_error"]
+        assert f"{pv.MAX_CONSECUTIVE_FAILURES} pages in a row" in status["last_error"]
+
+    def test_the_abort_message_counts_the_streak_not_every_failure(self, client, monkeypatch):
+        n = 8
+        sid = _add_source(
+            {"image": _images("s", range(1, n + 1)), "page_text": _page_texts("s", range(1, n + 1))}
+        )
+
+        class Storage(FakeStorage):
+            def download_from_path(self, path):
+                if "/page_text/" in path:
+                    # Page 2 is a picture page (classified by rule): it breaks
+                    # the first failure's streak.
+                    return (PICTURE if path.endswith("page_2.txt") else LONG_TEXT).encode()
+                return b"png"
+
+        monkeypatch.setattr(task_mod, "get_storage", lambda: Storage())
+        monkeypatch.setattr(task_mod, "classify_with_model", lambda *a, **k: None)
+        monkeypatch.setattr(task_mod, "BATCH_PAGES", 1)
+
+        result = task_mod.run_classification(sid)
+
+        assert result["aborted"] is True and result["failed"] == 6
+        error = _source(sid)[1]["page_visuals"]["error"]
+        assert error == f"the classifier failed {pv.MAX_CONSECUTIVE_FAILURES} pages in a row"
+
+    def test_a_claim_without_an_extraction_time_still_blocks_a_second_run(self, client, classify):
+        """A source with no extracted_at: the claim's JSON null and the
+        source's missing key are the same extraction."""
+        live = {
+            "page_visuals": {
+                "status": "running",
+                "run_id": "other",
+                "extracted_at": None,
+                "heartbeat_at": datetime.now(UTC).isoformat(),
+            }
+        }
+        sid = _add_source(auto_metadata=live)
+
+        assert task_mod.run_classification(sid)["status"] == "skipped"
+
+    def test_a_slow_batch_keeps_its_claim_alive(self, client, monkeypatch):
+        sid = _add_source()
+        beats = []
+        monkeypatch.setattr(task_mod, "get_storage", lambda: FakeStorage())
+        monkeypatch.setattr(task_mod, "HEARTBEAT_SECONDS", 0.05)
+        real_beat = task_mod.beat_claim
+        monkeypatch.setattr(task_mod, "beat_claim", lambda s, r: beats.append(1) or real_beat(s, r))
+
+        def slow(*a, **k):
+            import time
+
+            time.sleep(0.3)
+            return pv.PageVisual(False, "text", "model")
+
+        monkeypatch.setattr(task_mod, "classify_with_model", slow)
+
+        task_mod.run_classification(sid)
+
+        assert beats  # heartbeats while the batch was still running
 
     def test_a_failure_releases_the_claim(self, client, monkeypatch):
         sid = _add_source()

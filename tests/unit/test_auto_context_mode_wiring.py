@@ -315,3 +315,22 @@ def test_a_stored_context_mode_must_be_a_mode(mode):
     assert _config_shape_error({"retrieval_config": {"context_mode": mode}}) == (
         'retrieval_config.context_mode must be "text", "image" or "auto"'
     )
+
+
+def test_the_debug_images_leave_out_a_failed_flagged_page(retrieval, monkeypatch):
+    """A flagged page whose image failed is listed without content for the
+    formatter; the per-item debug images carry only real images."""
+
+    def resolve(db, items, delivery_mode, visual_only_kbs=frozenset()):
+        return {
+            SRC: [
+                {"page": 3, "content": "b64-3", "format": "png"},
+                {"page": 4, "content": None, "format": "png"},
+            ]
+        }
+
+    monkeypatch.setattr(ch, "_resolve_page_images", resolve)
+    out, _ = retrieval["run"]({KB: {"citation_granularity": "page", "context_mode": "auto"}})
+
+    [entry] = [i for i in out["retrieved_context"] if i.get("_type") != "retrieval_diagnostics"]
+    assert [img["page"] for img in entry["images"]] == [3]
