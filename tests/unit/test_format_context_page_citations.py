@@ -530,3 +530,109 @@ class TestShownAboveOnlyPointsAtPageUnits:
 
         assert "  [2] [Section: Terms | Page: 3]\n  body of chunk" in context
         assert "already shown" not in context
+
+
+class TestLazyPageTexts:
+    def _run(self, items, images, loader, **kwargs):
+        rec = Recorder()
+        options = PageCitations(
+            knowledge_base_ids=frozenset({KB}),
+            register_page=rec.register_page,
+            register_item=rec.register_item,
+            load_page_texts=loader,
+        )
+        blocks, diag = format_items_as_context(
+            items,
+            per_kb_context_mode={KB: "image"},
+            source_image_map=images,
+            labels=[None] * len(items),
+            page_citations=options,
+            **{"max_tokens": 64000, **kwargs},
+        )
+        return blocks, diag, rec
+
+    def test_no_page_text_is_loaded_when_the_images_are_shown(self):
+        calls = []
+        self._run([_hit("n1", [1, 2])], {SRC: _images([1, 2])}, lambda s, p: calls.append(p))
+
+        assert calls == []
+
+    def test_a_fallback_loads_only_its_own_pages(self):
+        calls = []
+
+        def loader(source_id, pages):
+            calls.append(list(pages))
+            return {p: f"text {p}" for p in pages}
+
+        blocks, _, _ = self._run(
+            [_hit("n1", [1, 2]), _hit("n2", [7], score=0.5)], {SRC: _images([1, 2])}, loader
+        )
+
+        assert calls == [[7]]
+        assert _txt(f"[3] {NAME}, PDF page 7\ntext 7") in blocks
+
+    def test_hits_after_the_budget_ran_out_load_nothing(self):
+        calls = []
+
+        def loader(source_id, pages):
+            calls.append(list(pages))
+            return {p: "x" * 4000 for p in pages}
+
+        _, diag, _ = self._run(
+            [
+                _hit("n1", [1]),
+                _hit("n2", [9], score=0.5, text="z" * 4000),
+                _hit("n3", [10], score=0.4),
+            ],
+            {SRC: _images([1])},
+            loader,
+            max_tokens=TOKENS_PER_IMAGE + 30,
+            overflow_text_max_tokens=0,
+        )
+
+        assert diag["items_dropped"] == 2
+        # n2 is reached and does not fit, which ends the context: n3 loads nothing.
+        assert calls == [[9]]
+
+
+class TestFailedPageImage:
+    def test_a_page_without_its_image_is_shown_by_its_text(self):
+        loaded = []
+
+        def loader(source_id, pages):
+            loaded.append(list(pages))
+            return {p: f"text {p}" for p in pages}
+
+        rec = Recorder()
+        options = PageCitations(
+            knowledge_base_ids=frozenset({KB}),
+            register_page=rec.register_page,
+            register_item=rec.register_item,
+            load_page_texts=loader,
+        )
+        blocks, diag = format_items_as_context(
+            [_hit("n1", [1, 2, 3])],
+            max_tokens=64000,
+            per_kb_context_mode={KB: "image"},
+            source_image_map={SRC: _images([1, 3])},
+            labels=[None],
+            page_citations=options,
+        )
+
+        assert blocks[1:6] == [
+            _txt(f"[1] {NAME}, PDF page 1"),
+            _img(1),
+            _txt(f"[2] {NAME}, PDF page 3"),
+            _img(3),
+            _txt(f"[3] {NAME}, PDF page 2\ntext 2"),
+        ]
+        assert loaded == [[2]]
+        assert diag["pages_without_image"] == [{"index": 0, "page": 2}]
+
+    def test_without_its_text_the_page_is_reported_and_gets_no_key(self):
+        rec = Recorder()
+        blocks, diag = _image_run([_hit("n1", [1, 2])], {SRC: _images([1])}, rec)
+
+        assert rec.pages == [("n1", 1)]
+        assert diag["pages_without_image"] == [{"index": 0, "page": 2}]
+        assert not any("PDF page 2" in t for t in _texts(blocks))

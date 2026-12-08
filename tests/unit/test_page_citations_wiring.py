@@ -117,6 +117,15 @@ class TestRegisterPage:
 
         assert keys == [1, 2, 3]
 
+    def test_the_registered_event_names_the_page(self):
+        events = []
+        registry = CitationRegistry(on_register=events.append)
+        registry.register(kb_chunk_unit_from_item(_item(), tool_name=None, call_id=None))
+        registry.register_page(self._unit(4))
+
+        assert "page" not in events[0]
+        assert events[1]["page"] == 4
+
     def test_page_keys_continue_the_run_numbering(self):
         registry = CitationRegistry()
         registry.register(kb_chunk_unit_from_item(_item(), tool_name=None, call_id=None))
@@ -214,11 +223,24 @@ def retrieval(monkeypatch):
         },
     )
 
-    def fake_page_texts(db, items):
-        state["page_text_calls"].append([i.item_id for i in items])
-        return {SRC: {3: "page three", 4: "page four"}}
+    state["lazy_calls"] = []
+    state["pairs_images"] = True
+    texts = {3: "page three", 4: "page four"}
 
-    monkeypatch.setattr(ch, "_resolve_page_texts", fake_page_texts)
+    class FakeLoader:
+        def __init__(self, db_session):
+            pass
+
+        def prefetch(self, items):
+            state["page_text_calls"].append([i.item_id for i in items])
+            return {SRC: dict(texts)}
+
+        def load(self, source_id, pages):
+            state["lazy_calls"].append((source_id, list(pages)))
+            return {p: texts[p] for p in pages if p in texts}
+
+    monkeypatch.setattr(ch, "PageTextLoader", FakeLoader)
+    monkeypatch.setattr(ch, "tool_results_keep_images_in_place", lambda: state["pairs_images"])
 
     def run(stored: dict[str, dict], configs=None, *, with_registry=True, register_page=True):
         session = MagicMock()
@@ -253,6 +275,13 @@ def retrieval(monkeypatch):
     return state
 
 
+def _texts_of(out) -> list[str]:
+    context = out["formatted_context"]
+    if isinstance(context, str):
+        return context.split("\n\n")
+    return [b["text"] for b in context if b.get("type") == "text"]
+
+
 def _entries(out):
     return [i for i in out["retrieved_context"] if i.get("_type") != "retrieval_diagnostics"]
 
@@ -279,7 +308,47 @@ class TestExecuteRetrieval:
         texts = [b.get("text") for b in out["formatted_context"]]
         assert texts[1] == "[1] contract.pdf, PDF page 3"
         assert out["formatted_context"][2]["type"] == "image_url"
-        assert registry.citation_map()["1"]["text_excerpt"] == "page three"
+        # Image mode loads no page text up front; the excerpt is the hit's text.
+        assert registry.citation_map()["1"]["text_excerpt"] == "chunk text"
+        assert retrieval["page_text_calls"] == []
+        assert retrieval["lazy_calls"] == []
+
+    def test_image_mode_loads_page_text_only_for_a_text_fallback(self, retrieval):
+        retrieval["items"] = [_item("c1", (5,)), _item("c2", (3,), score=0.5)]
+        out, registry, _ = retrieval["run"](
+            {KB: {"citation_granularity": "page", "context_mode": "image"}}
+        )
+
+        # c1 has no image for page 5, so its text is loaded; c2 shows its image.
+        assert retrieval["lazy_calls"] == [(SRC, [5])]
+        assert "  [1] [Section: Terms | Page: 5]\n  chunk text" in _texts_of(out)
+        assert registry.citation_map()["1"]["meta"]["citation_granularity"] == "item_fallback"
+
+    def test_without_image_pairing_image_mode_cites_by_item(self, retrieval):
+        retrieval["pairs_images"] = False
+        out, _, batches = retrieval["run"](
+            {KB: {"citation_granularity": "page", "context_mode": "image"}}
+        )
+
+        assert batches == [["c1"]]
+        assert "  [1] [Section: Terms | Pages: 3-4]" in _texts_of(out)
+        assert not any("PDF page" in t for t in _texts_of(out))
+
+    def test_without_image_pairing_text_mode_still_cites_by_page(self, retrieval):
+        retrieval["pairs_images"] = False
+        out, _, batches = retrieval["run"]({KB: {"citation_granularity": "page"}})
+
+        assert batches == []
+        assert "[1] contract.pdf, PDF page 3" in out["formatted_context"]
+
+    def test_an_item_fallback_is_marked_in_its_meta(self, retrieval):
+        retrieval["items"] = [_item("c1", (7,))]
+        _, registry, _ = retrieval["run"]({KB: {"citation_granularity": "page"}})
+
+        unit = registry.citation_map()["1"]
+        assert unit["meta"]["citation_granularity"] == "item_fallback"
+        assert unit["meta"]["pages"] == [7]
+        assert retrieval["items"][0].meta.get("citation_granularity") is None
 
     def test_retrieved_context_records_the_page_keys(self, retrieval):
         out, _, _ = retrieval["run"]({KB: {"citation_granularity": "page"}})
@@ -414,6 +483,113 @@ class TestResolvePageTexts:
         session.execute.assert_not_called()
 
 
+class TestPageTextLoader:
+    def _session(self, pages):
+        session = MagicMock()
+        derivs = {"page_text": [{"page": p, "storage_path": f"b/p{p}.txt"} for p in pages]}
+        session.execute.return_value.fetchall.return_value = [(SRC, derivs)]
+        return session
+
+    def test_a_lazy_load_downloads_only_the_pages_asked_and_caches_them(self, monkeypatch):
+        storage = _Storage()
+        monkeypatch.setattr(ch, "get_storage", lambda: storage)
+        loader = ch.PageTextLoader(self._session(range(1, 10)))
+
+        assert loader.load(SRC, [2, 3]) == {2: "text at b/p2.txt", 3: "text at b/p3.txt"}
+        assert loader.load(SRC, [3]) == {3: "text at b/p3.txt"}
+        assert sorted(storage.downloads) == ["b/p2.txt", "b/p3.txt"]
+
+    def test_the_downloads_of_one_search_are_capped(self, monkeypatch, caplog):
+        storage = _Storage()
+        monkeypatch.setattr(ch, "get_storage", lambda: storage)
+        cap = ch.PAGE_TEXT_MAX_PAGES_PER_SEARCH
+        loader = ch.PageTextLoader(self._session(range(1, cap + 10)))
+
+        for first in range(1, cap + 1, 5):
+            loader.load(SRC, list(range(first, first + 5)))
+        with caplog.at_level("INFO", logger=ch.logger.name):
+            over = loader.load(SRC, [cap + 5])
+
+        assert over == {}
+        assert len(storage.downloads) == cap
+        assert any("page text" in r.getMessage() for r in caplog.records)
+
+    def test_a_hit_over_the_page_limit_is_logged(self, monkeypatch, caplog):
+        monkeypatch.setattr(ch, "get_storage", lambda: _Storage())
+        limit = ch.PAGE_TEXT_MAX_PAGES_PER_HIT
+        loader = ch.PageTextLoader(self._session(range(1, limit + 2)))
+
+        with caplog.at_level("INFO", logger=ch.logger.name):
+            assert loader.load(SRC, list(range(1, limit + 2))) == {}
+
+        assert any(str(limit) in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------- image pairing
+
+
+def _image(n):
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{n}"}}
+
+
+def _split_unmarked(tc_id, result, tool_name=None):
+    """How a tool result is split when nothing marks the images' places."""
+    text_parts = [p["text"] for p in result if p.get("type") == "text"]
+    images = [p for p in result if p.get("type") == "image_url"]
+    tool = {"role": "tool", "tool_call_id": tc_id, "content": "\n".join(text_parts)}
+    user = {"role": "user", "content": [{"type": "text", "text": "Retrieved images:"}, *images]}
+    return tool, user
+
+
+def _split_marked(tc_id, result, tool_name=None):
+    """How a tool result is split when each image leaves a numbered marker."""
+    lines, blocks, n = [], [], 0
+    for part in result:
+        if part.get("type") == "text":
+            lines.append(part["text"])
+        elif part.get("type") == "image_url":
+            n += 1
+            lines.append(f"[image {n}]")
+            blocks += [{"type": "text", "text": f"[image {n}]"}, part]
+    tool = {"role": "tool", "tool_call_id": tc_id, "content": "\n".join(lines)}
+    return tool, {"role": "user", "content": [{"type": "text", "text": "Images:"}, *blocks]}
+
+
+def _split_moving_captions(tc_id, result, tool_name=None):
+    """Captions moved next to the images: the tool text no longer names them."""
+    lines, blocks = [], []
+    for i, part in enumerate(result):
+        nxt = result[i + 1] if i + 1 < len(result) else {}
+        if part.get("type") == "text" and nxt.get("type") == "image_url":
+            blocks.append(part)
+        elif part.get("type") == "text":
+            lines.append(part["text"])
+        else:
+            blocks.append(part)
+    tool = {"role": "tool", "tool_call_id": tc_id, "content": "\n".join(lines)}
+    return tool, {"role": "user", "content": blocks}
+
+
+class TestImagePairingProbe:
+    def test_marked_images_pair(self):
+        assert ch.tool_results_keep_images_in_place(_split_marked) is True
+
+    def test_unmarked_images_do_not_pair(self):
+        assert ch.tool_results_keep_images_in_place(_split_unmarked) is False
+
+    def test_moved_captions_do_not_count_as_pairing(self):
+        assert ch.tool_results_keep_images_in_place(_split_moving_captions) is False
+
+    def test_a_builder_that_fails_does_not_pair(self):
+        def broken(*args, **kwargs):
+            raise RuntimeError("changed signature")
+
+        assert ch.tool_results_keep_images_in_place(broken) is False
+
+    def test_the_installed_library_gives_an_answer(self):
+        assert ch.tool_results_keep_images_in_place() in (True, False)
+
+
 # ------------------------------------------------------------- tool build
 
 
@@ -507,6 +683,51 @@ class TestSearchHandler:
         assert unit["call_id"] == "call_7"
         assert unit["meta"]["page"] == 3
         assert unit["text_excerpt"] == "page three"
+
+    def test_parallel_searches_sharing_a_page_share_its_key(self):
+        import contextvars
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        registry = CitationRegistry()
+        barrier = threading.Barrier(4)
+        keys: list[int] = []
+        lock = threading.Lock()
+
+        def fake_create(**kwargs):
+            barrier.wait()
+            key = kwargs["register_page"](_item(f"hit-{kwargs['query']}"), 3, None)
+            with lock:
+                keys.append(key)
+            return "handler", {"formatted_context": "ctx", "errors": []}
+
+        reg_token = citation_registry_var.set(registry)
+        try:
+            with (
+                patch.object(tool_registry, "_get_flask_app", return_value=None),
+                patch.object(tool_registry, "Session"),
+                patch.object(tool_registry, "create_and_execute", side_effect=fake_create),
+            ):
+                handler = tool_registry._make_search_handler(MagicMock(name="db"))
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(
+                            contextvars.copy_context().run,
+                            handler,
+                            query=str(n),
+                            kb_configs=[{"id": KB}],
+                            max_tokens=100,
+                            session_history=None,
+                        )
+                        for n in range(4)
+                    ]
+                    for f in futures:
+                        f.result()
+        finally:
+            citation_registry_var.reset(reg_token)
+
+        assert keys == [1, 1, 1, 1]
+        assert len(registry) == 1
 
     def test_without_a_registry_no_page_callback_is_passed(self):
         passed: list = []
