@@ -73,8 +73,11 @@ dependencies = [
     # adds Agent(parallel_tool_calls=...), which the agent routes pass for an
     # agent that sets it (an older agentic raises TypeError there), and
     # agentic.llm.routing.supports_parallel_tool_calls, which
-    # services/agent_settings.py imports.
-    "powabase-agentic[rerankers]>=0.10.0",
+    # services/agent_settings.py imports. 0.11.0 keeps each image's place in a
+    # split tool result (`[image n]` markers), which page-granularity
+    # citations need on the agent tool path; an older agentic still works,
+    # with image-mode results cited per item instead of per page.
+    "powabase-agentic[rerankers]>=0.11.0",
     "pglast>=8.4",
 ]
 
