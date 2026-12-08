@@ -636,3 +636,57 @@ class TestFailedPageImage:
         assert rec.pages == [("n1", 1)]
         assert diag["pages_without_image"] == [{"index": 0, "page": 2}]
         assert not any("PDF page 2" in t for t in _texts(blocks))
+
+    def _options(self, rec, loaded):
+        def loader(source_id, pages):
+            loaded.append(list(pages))
+            return {p: f"text {p}" for p in pages}
+
+        return PageCitations(
+            knowledge_base_ids=frozenset({KB}),
+            register_page=rec.register_page,
+            register_item=rec.register_item,
+            load_page_texts=loader,
+        )
+
+    def test_a_missing_image_is_handled_when_the_other_pages_were_shown_above(self):
+        rec, loaded = Recorder(), []
+        blocks, diag = format_items_as_context(
+            [_hit("n1", [1]), _hit("n2", [1, 2], score=0.8)],
+            max_tokens=64000,
+            per_kb_context_mode={KB: "image"},
+            source_image_map={SRC: _images([1])},
+            labels=[None, None],
+            page_citations=self._options(rec, loaded),
+        )
+
+        assert _txt(f"[1] {NAME}, PDF page 1 (shown above)") in blocks
+        assert _txt(f"[2] {NAME}, PDF page 2\ntext 2") in blocks
+        assert loaded == [[2]]
+        assert diag["pages_without_image"] == [{"index": 1, "page": 2}]
+
+    def test_a_missing_image_is_in_the_text_fallback_when_the_images_do_not_fit(self):
+        rec, loaded = Recorder(), []
+        blocks, diag = format_items_as_context(
+            [_hit("n1", [1, 2])],
+            max_tokens=100,
+            per_kb_context_mode={KB: "image"},
+            source_image_map={SRC: _images([1])},
+            labels=[None],
+            page_citations=self._options(rec, loaded),
+        )
+
+        assert blocks[1:3] == [
+            _txt(f"[1] {NAME}, PDF page 1 {LEFT_OUT}\ntext 1"),
+            _txt(f"[2] {NAME}, PDF page 2 {LEFT_OUT}\ntext 2"),
+        ]
+        assert diag["pages_without_image"] == [{"index": 0, "page": 2}]
+
+
+class TestBlankPages:
+    def test_a_page_with_empty_text_is_still_its_own_unit(self):
+        rec = Recorder()
+        context, _ = _text_run([_hit("c1", [1, 2])], rec, page_texts={SRC: {1: "one", 2: ""}})
+
+        assert f"[2] {NAME}, PDF page 2\n" in context
+        assert rec.pages == [("c1", 1), ("c1", 2)]

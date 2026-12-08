@@ -483,7 +483,49 @@ class TestResolvePageTexts:
         session.execute.assert_not_called()
 
 
+class _BlankStorage(_Storage):
+    def download_from_path(self, path):
+        self.downloads.append(path)
+        return b"" if path == "b/p2.txt" else b"text"
+
+
 class TestPageTextLoader:
+    def test_a_blank_page_keeps_its_empty_text(self, monkeypatch):
+        monkeypatch.setattr(ch, "get_storage", lambda: _BlankStorage())
+        loader = ch.PageTextLoader(self._session([1, 2, 3]))
+
+        assert loader.prefetch([_item("c1", (1, 2, 3))]) == {SRC: {1: "text", 2: "", 3: "text"}}
+        assert loader.load(SRC, [2]) == {2: ""}
+
+    def test_the_cap_keeps_the_pages_of_the_better_ranked_hits(self, monkeypatch):
+        storage = _Storage()
+        monkeypatch.setattr(ch, "get_storage", lambda: storage)
+        monkeypatch.setattr(ch, "PAGE_TEXT_MAX_PAGES_PER_SEARCH", 2)
+        other = "6f2504e0-4f89-11d3-9a0c-0305e82c3399"
+        session = MagicMock()
+        derivs = {"page_text": [{"page": p, "storage_path": f"b/p{p}.txt"} for p in range(1, 10)]}
+        session.execute.return_value.fetchall.return_value = [(SRC, derivs), (other, derivs)]
+        loader = ch.PageTextLoader(session)
+
+        # The best hit is on late pages; a worse hit of its source is on an early page.
+        texts = loader.prefetch(
+            [_item("top", (8, 9)), _item("low", (1,), source_id=other), _item("mid", (3,))]
+        )
+
+        assert texts == {SRC: {8: "text at b/p8.txt", 9: "text at b/p9.txt"}}
+
+    def test_a_hit_over_the_page_limit_is_logged_once(self, monkeypatch, caplog):
+        monkeypatch.setattr(ch, "get_storage", lambda: _Storage())
+        limit = ch.PAGE_TEXT_MAX_PAGES_PER_HIT
+        pages = list(range(1, limit + 2))
+        loader = ch.PageTextLoader(self._session(pages))
+
+        with caplog.at_level("INFO", logger=ch.logger.name):
+            loader.prefetch([_item("big", pages)])
+            loader.load(SRC, pages)
+
+        assert sum("spans" in r.getMessage() for r in caplog.records) == 1
+
     def _session(self, pages):
         session = MagicMock()
         derivs = {"page_text": [{"page": p, "storage_path": f"b/p{p}.txt"} for p in pages]}
@@ -586,8 +628,12 @@ class TestImagePairingProbe:
 
         assert ch.tool_results_keep_images_in_place(broken) is False
 
-    def test_the_installed_library_gives_an_answer(self):
-        assert ch.tool_results_keep_images_in_place() in (True, False)
+    def test_the_default_probes_the_installed_library(self):
+        from agentic.agent.agent import _build_tool_message
+
+        assert ch.tool_results_keep_images_in_place() is ch.tool_results_keep_images_in_place(
+            _build_tool_message
+        )
 
 
 # ------------------------------------------------------------- tool build
@@ -690,7 +736,7 @@ class TestSearchHandler:
         from concurrent.futures import ThreadPoolExecutor
 
         registry = CitationRegistry()
-        barrier = threading.Barrier(4)
+        barrier = threading.Barrier(4, timeout=5)
         keys: list[int] = []
         lock = threading.Lock()
 
