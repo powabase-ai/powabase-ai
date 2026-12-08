@@ -2052,7 +2052,8 @@ def run_agent_stream(agent_id: str):
 
     `runtime_knowledge_bases` (optional): a list of up to 10 objects,
     ``{id, top_k?, retrieval_method?, similarity_threshold?, filter_metadata?,
-    source_ids?, max_context_tokens?, context_mode?}``. Each entry joins the run's
+    source_ids?, max_context_tokens?, context_mode?, citation_granularity?}``. Each entry
+    joins the run's
     ``knowledge_search`` tool for THIS request only — nothing is persisted,
     so follow-up messages must re-send it. An entry naming a knowledge base
     that is also attached to the agent overrides that attachment's config
@@ -2067,7 +2068,10 @@ def run_agent_stream(agent_id: str):
     on a knowledge base whose stored mode is text uses the existing image-mode
     behavior — its stored `image_delivery` or the default, bounded by the token
     budget — and falls back to text for a knowledge base with no page images;
-    preload `knowledge_bases` entries do not accept it) — and the request 400s
+    preload `knowledge_bases` entries do not accept it, `citation_granularity`
+    `"item"` or `"page"` — overrides the stored `retrieval_config` value for this
+    run; `"page"` cites that knowledge base's hits by PDF page, one citation
+    unit per page shown, when the run collects citations) — and the request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. Combinable

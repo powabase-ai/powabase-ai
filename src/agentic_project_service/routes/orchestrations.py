@@ -988,7 +988,8 @@ def run_orchestration_stream(orch_id: str):
 
     `runtime_knowledge_bases` (optional): a list of up to 10 objects,
     ``{id, top_k?, retrieval_method?, similarity_threshold?, filter_metadata?,
-    source_ids?, max_context_tokens?, context_mode?, agent_ids?}``. Each entry joins the run's
+    source_ids?, max_context_tokens?, context_mode?, citation_granularity?, agent_ids?}``.
+    Each entry joins the run's
     ``knowledge_search`` tool for THIS request only — nothing is persisted,
     so follow-up messages must re-send it. An entry naming a knowledge base
     that is also attached to a sub-agent overrides that attachment's config
@@ -999,7 +1000,10 @@ def run_orchestration_stream(orch_id: str):
     knowledge base, `max_context_tokens` an int within the same bounds as
     the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"` or
     `"image"` — delivers that knowledge base's hits as extracted text or as
-    page images for this run, overriding its stored `retrieval_config`) — and the request 400s
+    page images for this run, overriding its stored `retrieval_config`,
+    `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
+    always ignored here: an orchestration run has no citation registry, so its
+    hits are cited by item) — and the request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. An

@@ -7,6 +7,8 @@ Used by both the KB search API endpoint and the agent run endpoint.
 
 import asyncio
 import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from sqlalchemy import text
@@ -2438,6 +2440,73 @@ def search_multiple_knowledge_bases(
 
 TOKENS_PER_IMAGE = 1000  # Conservative estimate for image token budget
 
+# Values of a retrieval config's ``citation_granularity``. "item" (the default)
+# makes each retrieved hit one citation unit; "page" makes each PDF page shown
+# one unit (see ``PageCitations``).
+CITATION_GRANULARITIES = ("item", "page")
+
+# Closing line of a context that holds page units. The system prompt's
+# citation instruction says to cite a unit by its [k] label; this says what
+# a page label names.
+PAGE_CITATION_NOTE = (
+    '[Each "[k] <document>, PDF page <n>" label names one PDF page of that document. '
+    "Cite a page with its [k] marker.]"
+)
+
+# Stands in for a citation key when a page-mode block is measured against the
+# budget: keys are registered only for blocks that are shown, so the real key
+# does not exist yet.
+_KEY_PLACEHOLDER = 99999
+
+
+@dataclass(frozen=True)
+class PageCitations:
+    """Page citation granularity for ``format_items_as_context``.
+
+    Hits from ``knowledge_base_ids`` are cited by PDF page: each page shown is
+    its own citation unit, labelled ``[k] <source name>, PDF page <n>``. Its
+    key comes from ``register_page(item, page, page_text)`` when the page is
+    shown, and only then; a page shown again returns the key it already has.
+    ``page_texts`` (``source_id -> {page: text}``, from the ``page_text``
+    derivatives) is each page's own text, loaded up front; for a page not in
+    it, ``load_page_texts(source_id, pages)`` is asked when the page is about
+    to be shown as text, and only then. Text output shows that text; a hit
+    without text for each page it would show falls back to the item label,
+    with a key from ``register_item(item)``, again only when shown. A page
+    shown as an image is registered without its text (the unit's excerpt is
+    then the hit's text).
+    """
+
+    knowledge_base_ids: frozenset[str]
+    register_page: Callable[[RetrievedItem, int, str | None], int]
+    register_item: Callable[[RetrievedItem], int]
+    page_texts: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    load_page_texts: Callable[[str | None, list[int]], Mapping[int, str]] | None = None
+
+
+@dataclass(frozen=True)
+class _CitedText:
+    """A text block of a page-mode hit, rendered once its key is registered.
+
+    ``page`` is the PDF page of a page unit, or None for an item-level unit.
+    ``marks_seen`` are the pages an item-level block marks as shown.
+    """
+
+    render: Callable[[int], str]
+    page: int | None = None
+    page_text: str | None = None
+    marks_seen: tuple[int, ...] = ()
+
+
+def _page_source_name(item: RetrievedItem) -> str:
+    meta = item.meta or {}
+    return meta.get("source_name") or meta.get("doc_name") or item.source_id or "Unknown"
+
+
+def _page_label(key: int, name: str, page: object) -> str:
+    return f"[{key}] {name}, PDF page {page}"
+
+
 # In image mode, a hit whose page images do not fit the context budget is
 # included as its extracted text instead, drawing on a second budget. That
 # budget is spent ON TOP OF the context budget, not inside it, and is capped at
@@ -2616,8 +2685,9 @@ def format_items_as_context(
     image_delivery: str = "base64",
     group_by_document: bool = True,
     citations_enabled: bool = False,
-    labels: list[int] | None = None,
+    labels: list[int | None] | None = None,
     overflow_text_max_tokens: int | None = None,
+    page_citations: PageCitations | None = None,
 ) -> tuple[str | list[dict], dict]:
     """
     Format retrieved items into context for the LLM.
@@ -2651,6 +2721,13 @@ def format_items_as_context(
             not fit. Capped at ``max_tokens``; 0 turns the fallback off.
             Default ``OVERFLOW_TEXT_MAX_TOKENS``, i.e.
             ``min(16000, max_tokens)``.
+        page_citations: Cite the hits of these knowledge bases by PDF page
+            (see ``PageCitations``); their ``labels`` entries are not used.
+            A page hit shows no ``[n] [Section: ... | Pages: a-b]`` label;
+            each page it shows is a ``[k] <source name>, PDF page <n>``
+            block: directly before the page image, or followed by the page's
+            own text. Grouped output only. Without it, or for other
+            knowledge bases, the output is unchanged.
 
     Returns:
         Tuple of (formatted context (str or list[dict]), diagnostics dict)
@@ -2663,6 +2740,15 @@ def format_items_as_context(
 
     def _label(idx: int) -> int:
         return labels[idx] if labels is not None else idx + 1
+
+    page_kbs = page_citations.knowledge_base_ids if page_citations is not None else frozenset()
+    page_mode = any(item.knowledge_base_id in page_kbs for item in items)
+    if page_mode and not group_by_document:
+        raise ValueError("page citations need grouped output (group_by_document=True)")
+    # Keys of the page and item-level units shown for page-mode hits.
+    page_keys: list[dict] = []
+    item_keys: list[dict] = []
+    pages_without_image: list[dict] = []
 
     # Determine if any KB uses image mode
     any_image_mode = False
@@ -2682,6 +2768,92 @@ def format_items_as_context(
     # Track (source_id, page_number) pairs already included to skip
     # fully-overlapping items that would repeat the same page content.
     seen_pages: set[tuple[str | None, int]] = set()
+    # Pages shown as page units (a subset of seen_pages): only these can be
+    # pointed at as "(shown above)".
+    page_shown: set[tuple[str | None, int]] = set()
+
+    def _is_page_item(item: RetrievedItem) -> bool:
+        return item.knowledge_base_id in page_kbs
+
+    def _page_pieces(
+        item: RetrievedItem, pages: list[int], note: str | None = None
+    ) -> list[_CitedText] | None:
+        """One block per page, with that page's own text; None without it.
+
+        Pages already shown as page units in this call get a "(shown above)"
+        line under their key, if none of the hit's pages is new; else only
+        the new pages are shown, and each needs its text (loaded now if it
+        was not loaded up front).
+        """
+        if not pages:
+            return None
+        name = _page_source_name(item)
+        new = [p for p in pages if (item.source_id, p) not in page_shown]
+        if not new:
+            return [
+                _CitedText(lambda k, p=p: f"{_page_label(k, name, p)} (shown above)", page=p)
+                for p in pages
+            ]
+        texts = dict(page_citations.page_texts.get(item.source_id) or {})
+        missing = [p for p in new if texts.get(p) is None]
+        if missing and page_citations.load_page_texts is not None:
+            texts.update(page_citations.load_page_texts(item.source_id, missing))
+        if any(texts.get(p) is None for p in new):
+            return None
+        suffix = f" {note}" if note else ""
+        return [
+            _CitedText(
+                lambda k, p=p: f"{_page_label(k, name, p)}{suffix}\n{texts[p]}",
+                page=p,
+                page_text=texts[p],
+            )
+            for p in new
+        ]
+
+    def _item_piece(render: Callable[[int], str], marks_seen=()) -> list[_CitedText]:
+        return [_CitedText(render, marks_seen=tuple(marks_seen))]
+
+    def _item_text_piece(item: RetrievedItem, note: str | None = None) -> list[_CitedText]:
+        """Item-level block of a page-mode hit, as the grouped output shows a hit."""
+        chunk_ann = _format_chunk_annotation(item)
+        ann = f" [{chunk_ann}]" if chunk_ann else ""
+        item_pages = (item.meta or {}).get("pages", [])
+        if (
+            note is None
+            and item_pages
+            and all((item.source_id, p) in seen_pages for p in item_pages)
+        ):
+            return _item_piece(lambda k: f"  [{k}]{ann} (content already shown above)")
+        suffix = f" {note}" if note else ""
+        return _item_piece(
+            lambda k: f"  [{k}]{ann}{suffix}\n  {item.text}",
+            # The pages its "already shown" check reads, and no wider: a
+            # page range (start_page..end_page) would hide later hits' text.
+            marks_seen=item_pages,
+        )
+
+    def _estimate(pieces: list[_CitedText]) -> int:
+        return sum(len(p.render(_KEY_PLACEHOLDER)) // 4 for p in pieces)
+
+    def _register_page(idx: int, item: RetrievedItem, page: int, page_text: str | None) -> int:
+        key = page_citations.register_page(item, page, page_text)
+        page_keys.append({"index": idx, "page": page, "key": key})
+        seen_pages.add((item.source_id, page))
+        page_shown.add((item.source_id, page))
+        return key
+
+    def _commit(idx: int, item: RetrievedItem, pieces: list[_CitedText]) -> list[str]:
+        """Register the key of each block, now that it is shown; return the texts."""
+        texts = []
+        for piece in pieces:
+            if piece.page is not None:
+                key = _register_page(idx, item, piece.page, piece.page_text)
+            else:
+                key = page_citations.register_item(item)
+                item_keys.append({"index": idx, "key": key})
+                seen_pages.update((item.source_id, p) for p in piece.marks_seen)
+            texts.append(piece.render(key))
+        return texts
 
     if any_image_mode:
         # Multimodal output path
@@ -2723,6 +2895,174 @@ def format_items_as_context(
             overflow_indices.add(idx)
             return True
 
+        def _include_pieces(
+            idx: int,
+            item: RetrievedItem,
+            *options: list[_CitedText] | None,
+            overflow_only: bool = False,
+        ) -> bool:
+            """Show the first of ``options`` that fits; False if none does.
+
+            Each option is tried against the context budget (unless
+            ``overflow_only``), then against the text budget, before the next
+            option is tried. A hit's page texts come first; its item-level
+            block is the fallback, which is shorter whenever the pages hold
+            more than the hit.
+
+            Budget order, by choice: page texts that miss the context budget
+            but fit the text budget go there, even when the shorter item block
+            would have fit the context budget. Page units are what the
+            knowledge base asked for, so they are preferred over spending less
+            of the context budget.
+            """
+            nonlocal estimated_tokens, overflow_tokens
+            for pieces in options:
+                if pieces is None:
+                    continue
+                tokens = _estimate(pieces)
+                if not overflow_only and _fits(tokens):
+                    estimated_tokens += tokens
+                elif overflow_limit is None or (
+                    overflow_limit > 0 and overflow_tokens + tokens <= overflow_limit
+                ):
+                    overflow_tokens += tokens
+                    overflow_indices.add(idx)
+                else:
+                    continue
+                for text_block in _commit(idx, item, pieces):
+                    content_blocks.append({"type": "text", "text": text_block})
+                included_indices.add(idx)
+                return True
+            return False
+
+        def _image_block(img: dict) -> dict:
+            img_content = img.get("content")
+            if image_delivery == "base64":
+                fmt = img.get("format", "png").lower()
+                mime = f"image/{fmt}" if fmt not in ("jpg", "jpeg") else "image/jpeg"
+                return {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{img_content}"},
+                }
+            return {"type": "image_url", "image_url": {"url": img_content}}
+
+        def _note_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
+            """Log and list pages of an image-mode hit that have no image.
+
+            The image failed to load or was never rendered. Such a page is
+            shown by its text, as a page unit, when its text exists and fits;
+            otherwise it gets no key.
+            """
+            if not pages:
+                return
+            logger.warning(
+                "[format_items_as_context] No page image for source %s page(s) %s",
+                item.source_id,
+                pages,
+            )
+            pages_without_image.extend({"index": idx, "page": p} for p in pages)
+
+        def _show_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
+            """After a hit's images, its pages without an image, by their text."""
+            unseen = [p for p in pages if (item.source_id, p) not in page_shown]
+            if not unseen:
+                return
+            pieces = _page_pieces(item, unseen)
+            if pieces is not None:
+                _include_pieces(idx, item, pieces)
+
+        def _emit_page_item(idx: int, item: RetrievedItem, kb_mode: str) -> bool:
+            """Show a page-mode hit; False when the budget ran out."""
+            nonlocal estimated_tokens
+            pages = sorted(_pages_for_item(item))
+            has_text = bool((item.text or "").strip())
+
+            if (
+                kb_mode == "image"
+                and item.source_id in (source_image_map or {})
+                and not _is_structural_item(item)
+            ):
+                source_images = (source_image_map or {}).get(item.source_id, [])
+                matched_images = (
+                    [img for img in source_images if img.get("page") in pages]
+                    if pages
+                    else sorted(source_images, key=lambda x: x.get("page", 0))
+                )
+                unseen_images = [
+                    img
+                    for img in matched_images
+                    if (item.source_id, img.get("page")) not in page_shown
+                ]
+                # Only images that can be attached get a key and are budgeted.
+                new_images = [img for img in unseen_images if img.get("content")]
+                name = _page_source_name(item)
+                with_image = {img.get("page") for img in source_images if img.get("content")}
+                without_image = [p for p in pages if p not in with_image]
+                _note_pages_without_image(idx, item, without_image)
+
+                if new_images:
+                    item_tokens = sum(
+                        len(_page_label(_KEY_PLACEHOLDER, name, img.get("page"))) // 4
+                        + TOKENS_PER_IMAGE
+                        for img in new_images
+                    )
+                    if not _fits(item_tokens):
+                        fallback_pages = sorted(
+                            {img.get("page") for img in new_images}
+                            | {p for p in without_image if (item.source_id, p) not in page_shown}
+                        )
+                        page_pieces = _page_pieces(item, fallback_pages, _IMAGE_LEFT_OUT_NOTE)
+                        if page_pieces is None and not has_text:
+                            return True  # no text to fall back to: omitted
+                        return _include_pieces(
+                            idx,
+                            item,
+                            page_pieces,
+                            _item_text_piece(item, _IMAGE_LEFT_OUT_NOTE) if has_text else None,
+                            overflow_only=True,
+                        )
+
+                    for img in new_images:
+                        page = img.get("page")
+                        # Shown as an image: registered without its text, so
+                        # no page text is loaded for it.
+                        key = _register_page(idx, item, page, None)
+                        content_blocks.append(
+                            {"type": "text", "text": _page_label(key, name, page)}
+                        )
+                        content_blocks.append(_image_block(img))
+                        if img.get("storage_path"):
+                            image_refs.append(
+                                {
+                                    "block_index": len(content_blocks) - 1,
+                                    "storage_path": img.get("storage_path"),
+                                    "format": img.get("format", "png"),
+                                }
+                            )
+                    estimated_tokens += item_tokens
+                    included_indices.add(idx)
+                    _show_pages_without_image(idx, item, without_image)
+                    return True
+
+                if matched_images and not unseen_images:
+                    # Every page is already shown: point at it under its key.
+                    shown = sorted({img.get("page") for img in matched_images})
+                    pieces = [
+                        _CitedText(
+                            lambda k, p=p: f"{_page_label(k, name, p)} (shown above)", page=p
+                        )
+                        for p in shown
+                    ]
+                    if not _include_pieces(idx, item, pieces):
+                        return False
+                    _show_pages_without_image(idx, item, without_image)
+                    return True
+
+            # No page image to attach, text mode, or a document outline: the
+            # hit's page texts, else its item-level block.
+            page_pieces = None if _is_structural_item(item) else _page_pieces(item, pages)
+            return _include_pieces(idx, item, page_pieces, _item_text_piece(item))
+
         if group_by_document:
             doc_groups = _group_items_by_document(items)
             budget_exhausted = False
@@ -2745,6 +3085,12 @@ def format_items_as_context(
 
                 for orig_idx, item in group_items:
                     kb_mode = (per_kb_context_mode or {}).get(item.knowledge_base_id, "text")
+
+                    if _is_page_item(item):
+                        if not _emit_page_item(orig_idx, item, kb_mode):
+                            budget_exhausted = True
+                            break
+                        continue
 
                     if (
                         kb_mode == "image"
@@ -3039,6 +3385,8 @@ def format_items_as_context(
                 f"(image budget {token_limit}, text budget {overflow_limit} tokens)"
             )
             content_blocks.append({"type": "text", "text": _omitted_hits_note(omitted)})
+        if page_keys:
+            content_blocks.append({"type": "text", "text": PAGE_CITATION_NOTE})
 
         diagnostics = {
             "total_items": len(items),
@@ -3054,6 +3402,10 @@ def format_items_as_context(
             "format_mode": "grouped" if group_by_document else "flat",
             "image_refs": image_refs,
         }
+        if page_mode:
+            diagnostics["page_citations"] = page_keys
+            diagnostics["item_citation_keys"] = item_keys
+            diagnostics["pages_without_image"] = pages_without_image
         return content_blocks, diagnostics
 
     # Text-only output path
@@ -3087,6 +3439,34 @@ def format_items_as_context(
             estimated_tokens += header_tokens
 
             for orig_idx, item in group_items:
+                if _is_page_item(item):
+                    page_pieces = (
+                        None
+                        if _is_structural_item(item)
+                        else _page_pieces(item, sorted(_pages_for_item(item)))
+                    )
+                    # The page texts if they fit, else the shorter item block.
+                    shown = False
+                    for pieces in (page_pieces, _item_text_piece(item)):
+                        if pieces is None:
+                            continue
+                        item_tokens = _estimate(pieces)
+                        if token_limit and estimated_tokens + item_tokens > token_limit:
+                            continue
+                        context_parts.extend(_commit(orig_idx, item, pieces))
+                        estimated_tokens += item_tokens
+                        included_indices.add(orig_idx)
+                        shown = True
+                        break
+                    if not shown:
+                        logger.warning(
+                            f"[format_items_as_context] Dropping remaining items "
+                            f"(hit {token_limit} token limit)"
+                        )
+                        budget_exhausted = True
+                        break
+                    continue
+
                 item_pages = (item.meta or {}).get("pages", [])
                 new_pages = [p for p in item_pages if (item.source_id, p) not in seen_pages]
                 chunk_ann = _format_chunk_annotation(item)
@@ -3171,9 +3551,14 @@ def format_items_as_context(
         "included_indices": sorted(included_indices),
         "format_mode": "grouped" if group_by_document else "flat",
     }
+    if page_mode:
+        diagnostics["page_citations"] = page_keys
+        diagnostics["item_citation_keys"] = item_keys
     omitted = len(items) - len(included_indices)
     if omitted:
         context_parts.append(_omitted_hits_note(omitted))
+    if page_keys:
+        context_parts.append(PAGE_CITATION_NOTE)
     return "\n\n".join(context_parts), diagnostics
 
 

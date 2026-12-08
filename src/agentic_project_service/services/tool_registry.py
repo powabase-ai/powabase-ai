@@ -11,7 +11,11 @@ from sqlalchemy.orm import Session
 from agentic.agent.tools import BuiltinTool, CustomTool, KnowledgeSearchTool, ToolDefinition
 
 from ..models.tenant import AgentKnowledgeBase, AgentMcpServer, AgentTool, KnowledgeBase, Tool
-from ..services.context_handler import RUNTIME_CONTEXT_MODE_KEY, create_and_execute
+from ..services.context_handler import (
+    RUNTIME_CITATION_GRANULARITY_KEY,
+    RUNTIME_CONTEXT_MODE_KEY,
+    create_and_execute,
+)
 from ..tools.builtin import BUILTIN_HANDLERS, BUILTIN_TOOL_DEFINITIONS
 from . import agent_sql
 from . import billing_port as billing
@@ -19,6 +23,7 @@ from .citation_registry import (
     get_citation_registry,
     get_current_tool_call_id,
     kb_chunk_unit_from_item,
+    kb_page_unit_from_item,
 )
 from .mcp_citations import citation_mapping_error, key_mcp_result
 from .run_context import (
@@ -369,6 +374,7 @@ def _make_search_handler(db_session, tool_name: str = "knowledge_search"):
     def _raw_handler(query, kb_configs, max_tokens, session_history):
         registry = get_citation_registry()
         register_items = None
+        register_page = None
         if registry is not None:
             call_id = get_current_tool_call_id()
 
@@ -376,6 +382,13 @@ def _make_search_handler(db_session, tool_name: str = "knowledge_search"):
                 return registry.register_many(
                     kb_chunk_unit_from_item(item, tool_name=tool_name, call_id=call_id)
                     for item in items
+                )
+
+            def register_page(item, page, page_text):
+                return registry.register_page(
+                    kb_page_unit_from_item(
+                        item, page, page_text, tool_name=tool_name, call_id=call_id
+                    )
                 )
 
         call_session = Session(bind=engine)
@@ -387,6 +400,7 @@ def _make_search_handler(db_session, tool_name: str = "knowledge_search"):
                 max_context_tokens=max_tokens,
                 session_history=session_history,
                 register_items=register_items,
+                register_page=register_page,
             )
             # Commit the context_handler immediately so it's visible in the DB
             # even before the ReAct loop completes
@@ -531,6 +545,8 @@ def build_kb_tools_for_agent(
                 cfg[key] = entry[key]
         if entry.get("context_mode") is not None:
             cfg[RUNTIME_CONTEXT_MODE_KEY] = entry["context_mode"]
+        if entry.get("citation_granularity") is not None:
+            cfg[RUNTIME_CITATION_GRANULARITY_KEY] = entry["citation_granularity"]
         configs_by_id[str(kb.id)] = cfg  # runtime overrides attached
         raw_config_by_id[str(kb.id)] = entry
 

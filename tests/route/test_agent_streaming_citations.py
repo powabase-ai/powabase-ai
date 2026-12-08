@@ -96,6 +96,7 @@ def fake_retrieval(mocker):
         max_context_tokens=None,
         session_history=None,
         register_items=None,
+        register_page=None,
     ):
         kb_id = knowledge_base_configs[0]["id"]
         items = [
@@ -340,3 +341,99 @@ def test_a_citation_storage_failure_does_not_fail_a_completed_run(
     run_id = _events(resp, "start")[0]["run_id"]
     run = client.get(f"/api/agents/runs/{run_id}", headers=auth_headers).get_json()
     assert run["status"] == "completed"
+
+
+_PAGE_SOURCE = str(uuid.uuid5(_NS, "page-source"))
+
+
+@pytest.fixture
+def page_kb_agent(client, mock_auth, auth_headers, test_agent):
+    resp = client.post(
+        "/api/knowledge-bases",
+        json={
+            "name": "Page KB",
+            "retrieval_config": {"method": "vector_search", "citation_granularity": "page"},
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    kb_id = resp.get_json()["id"]
+    resp = client.post(
+        f"/api/agents/{test_agent['id']}/knowledge-bases",
+        json={"knowledge_base_id": kb_id},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    return {"agent_id": test_agent["id"], "kb_id": kb_id}
+
+
+@pytest.fixture
+def fake_page_search(mocker):
+    """Real retrieval over a canned hit on pages 3-4, with stored page texts."""
+    texts = {3: "Delivery is due in May.", 4: "The price is fixed."}
+
+    def search(**kwargs):
+        return [
+            RetrievedItem(
+                item_id=_chunk_id("pages", 1),
+                text="Delivery is due in May. The price is fixed.",
+                score=0.9,
+                source_id=_PAGE_SOURCE,
+                knowledge_base_id=kwargs["knowledge_base_id"],
+                meta={"pages": [3, 4], "source_name": "contract.pdf"},
+            )
+        ]
+
+    class Loader:
+        def __init__(self, db_session):
+            pass
+
+        def prefetch(self, items):
+            return {_PAGE_SOURCE: dict(texts)}
+
+        def load(self, source_id, pages):
+            return {p: texts[p] for p in pages if p in texts}
+
+    mocker.patch(
+        "agentic_project_service.services.context_handler.search_knowledge_base",
+        side_effect=search,
+    )
+    mocker.patch("agentic_project_service.services.context_handler.PageTextLoader", Loader)
+
+
+def test_a_page_marker_resolves_to_that_one_page(
+    client, page_kb_agent, fake_page_search, auth_headers, mocker
+):
+    seen = {}
+
+    def fake_run(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_p", {"query": "price"})
+        seen["search"] = tools["knowledge_search"].execute({"query": "price"}, context)
+        _tool_call(context, "knowledge_search", "call_q", {"query": "price again"})
+        seen["again"] = tools["knowledge_search"].execute({"query": "price again"}, context)
+        return _make_fake_agent_output(content="The price is fixed [2].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=fake_run)
+    resp = _stream(client, auth_headers, page_kb_agent["agent_id"], citations_enabled=True)
+
+    assert "[1] contract.pdf, PDF page 3\nDelivery is due in May." in seen["search"]
+    assert "[2] contract.pdf, PDF page 4\nThe price is fixed." in seen["search"]
+    # The second search shows the same pages under the same keys.
+    assert "[2] contract.pdf, PDF page 4" in seen["again"]
+
+    registered = _events(resp, "citation_registered")
+    assert [(e["key"], e["page"]) for e in registered] == [(1, 3), (2, 4)]
+
+    [complete] = _events(resp, "complete")
+    [cite] = complete["citations"]
+    assert cite["key"] == "2"
+    assert cite["meta"]["page"] == 4
+    assert cite["meta"]["pages"] == [4]
+    assert cite["meta"]["citation_granularity"] == "page"
+    assert cite["text_excerpt"] == "The price is fixed."
+
+    run_id = _events(resp, "start")[0]["run_id"]
+    assert _rows(run_id) == [
+        (1, False, "kb_chunk", page_kb_agent["kb_id"]),
+        (2, True, "kb_chunk", page_kb_agent["kb_id"]),
+    ]
