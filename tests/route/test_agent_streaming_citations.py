@@ -96,6 +96,7 @@ def fake_retrieval(mocker):
         max_context_tokens=None,
         session_history=None,
         register_items=None,
+        register_page=None,
     ):
         kb_id = knowledge_base_configs[0]["id"]
         items = [
