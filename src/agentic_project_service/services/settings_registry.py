@@ -1020,6 +1020,47 @@ def _build_registry() -> dict[str, SettingDef]:
             description="How multimodal KB content images are delivered.",
         ),
         SettingDef(
+            key="PAGE_VISUAL_MODEL",
+            category=cat,
+            label="Auto Mode Page Classifier Model",
+            type="str",
+            default="gpt-5-mini",
+            choices=_VISION_MODEL_CHOICES,
+            subcategory="llm_model",
+            description=(
+                "Knowledge bases in context mode 'auto' only. The vision model "
+                "asked once per page, at indexing, whether the page image "
+                "holds information its extracted text misses; such a page is "
+                "shown as its image, every other page as its text. A knowledge "
+                "base's retrieval_config.page_visuals.model overrides it."
+            ),
+        ),
+        SettingDef(
+            key="PAGE_VISUAL_REASONING_EFFORT",
+            category=cat,
+            label="Auto Mode Page Classifier Reasoning Effort",
+            type="str",
+            default="",
+            choices=["", "none", "minimal", "low", "medium", "high"],
+            advanced=True,
+            description=(
+                "Reasoning effort sent with each page classification; empty "
+                "sends none (the model's default). A knowledge base's "
+                "retrieval_config.page_visuals.reasoning_effort overrides it."
+            ),
+        ),
+        SettingDef(
+            key="PAGE_VISUAL_CONCURRENCY",
+            category=cat,
+            label="Auto Mode Page Classifier Concurrency",
+            type="int",
+            default=4,
+            min=1,
+            max=16,
+            advanced=True,
+            description="Pages of one source classified at the same time.",
+        ),
+        SettingDef(
             key="HYBRID_DEFAULT_VECTOR_WEIGHT",
             category=cat,
             label="Hybrid Vector Weight",

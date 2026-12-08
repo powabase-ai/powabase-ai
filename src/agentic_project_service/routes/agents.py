@@ -2062,9 +2062,13 @@ def run_agent_stream(agent_id: str):
     of the known enum values, `similarity_threshold` a number 0-1,
     `filter_metadata` an object, `source_ids` each indexed into THAT entry's
     knowledge base, `max_context_tokens` an int within the same bounds as
-    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"` or
-    `"image"` — delivers that knowledge base's hits as extracted text or as
-    page images for this run, overriding its stored `retrieval_config`; `"image"`
+    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"`,
+    `"image"` or `"auto"` — delivers that knowledge base's hits as extracted
+    text, as page images, or as page images only for pages classified as
+    needing them (pages not yet classified are images: `"auto"` on a
+    knowledge base whose stored mode is not auto classifies nothing, so it
+    behaves like `"image"` until its pages are classified) for this run,
+    overriding its stored `retrieval_config`; `"image"`
     on a knowledge base whose stored mode is text uses the existing image-mode
     behavior — its stored `image_delivery` or the default, bounded by the token
     budget — and falls back to text for a knowledge base with no page images;

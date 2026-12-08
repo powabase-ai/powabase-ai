@@ -1816,6 +1816,30 @@ def _clear_source_item_rows(session, knowledge_base_id, indexed_source_id, delet
     return removed
 
 
+def _dispatch_page_visuals(kb: dict | None, knowledge_base_id: str, source_id: str) -> None:
+    """Queue page classification for a source an auto-mode KB just indexed.
+
+    Only for ``retrieval_config.context_mode == "auto"``: other modes never
+    read the flags, and classification costs a model call per page. Pages
+    already classified (the source is shared with another auto KB) are
+    skipped by the task. Never raises: indexing has already succeeded.
+    """
+    retrieval_config = (kb or {}).get("retrieval_config")
+    if not isinstance(retrieval_config, dict) or retrieval_config.get("context_mode") != "auto":
+        return
+    try:
+        from .page_visuals import classify_source_page_visuals
+
+        classify_source_page_visuals.delay(source_id, knowledge_base_id=knowledge_base_id)
+    except Exception:
+        logger.warning(
+            "Failed to queue page classification of source %s for KB %s",
+            source_id,
+            knowledge_base_id,
+            exc_info=True,
+        )
+
+
 def _run_index_body(
     *,
     knowledge_base_id: str,
@@ -2190,6 +2214,11 @@ def _run_index_body(
             knowledge_base_id,
             exc_info=True,
         )
+
+    # An auto-mode KB shows a page as its image only when the page needs it:
+    # classify this source's pages, on their own task (it never fails this
+    # indexing; an unclassified page is shown as its image meanwhile).
+    _dispatch_page_visuals(kb, knowledge_base_id, source_id)
 
     if strategy == "page_index":
         artifact_desc = (

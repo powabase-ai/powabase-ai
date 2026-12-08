@@ -193,6 +193,7 @@ jobs:
             tests/test_index_source_retry.py \
             tests/test_run_usage_cache_creation_store.py \
             tests/test_agent_sql_store.py \
+            tests/test_page_visuals_store.py \
             "tests/route/test_agent_streaming.py::TestToolsActAsTheCaller" \
             "tests/route/test_orchestration_streaming.py::TestSubAgentToolsActAsTheCaller" \
             "tests/route/test_agent_streaming.py::TestPausedRunsAreRegisteredUnderTheCaller" \

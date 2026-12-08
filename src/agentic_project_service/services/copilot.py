@@ -483,7 +483,9 @@ COPILOT_TOOLS = [
                                     "  method (required): 'vector_search', 'full_text', 'hybrid', or 'tree_search' "
                                     "(tree_search only for page_index strategy)\n"
                                     "  top_k (int, default 5): number of results\n"
-                                    "  context_mode ('text'|'image', default 'text'): return text chunks or page images\n"
+                                    "  context_mode ('text'|'image'|'auto', default 'text'): return text chunks, "
+                                    "page images, or 'auto': a page image only where the page holds what its "
+                                    "text misses\n"
                                     "  vector_weight (float 0-1, default 0.5): hybrid only, weight for vector vs keyword\n"
                                     "  ts_language (str, default 'english'): full-text search language\n"
                                     "  retrieval_model (str): page_index only, LLM for tree search (default 'gpt-5-mini')\n"
@@ -507,8 +509,12 @@ COPILOT_TOOLS = [
                                     },
                                     "context_mode": {
                                         "type": "string",
-                                        "enum": ["text", "image"],
-                                        "description": "Return text chunks or page images (default 'text')",
+                                        "enum": ["text", "image", "auto"],
+                                        "description": (
+                                            "Return text chunks, page images, or 'auto': a page "
+                                            "image only where the page holds what its text "
+                                            "misses (default 'text')"
+                                        ),
                                     },
                                     "vector_weight": {
                                         "type": "number",

@@ -998,9 +998,11 @@ def run_orchestration_stream(orch_id: str):
     of the known enum values, `similarity_threshold` a number 0-1,
     `filter_metadata` an object, `source_ids` each indexed into THAT entry's
     knowledge base, `max_context_tokens` an int within the same bounds as
-    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"` or
-    `"image"` — delivers that knowledge base's hits as extracted text or as
-    page images for this run, overriding its stored `retrieval_config`,
+    the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"`,
+    `"image"` or `"auto"` — delivers that knowledge base's hits as extracted
+    text, as page images, or as page images only for pages classified as
+    needing them (unclassified pages are images) for this run, overriding
+    its stored `retrieval_config`,
     `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
     always ignored here: an orchestration run has no citation registry, so its
     hits are cited by item) — and the request 400s

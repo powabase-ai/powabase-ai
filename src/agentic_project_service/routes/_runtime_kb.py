@@ -10,13 +10,14 @@ import uuid
 from sqlalchemy import text
 
 from ..db import AI_SCHEMA
+from ..services.knowledge_search import CONTEXT_MODES
 from ..services.settings_registry import SETTINGS_REGISTRY
 
 RUNTIME_KB_MAX_ENTRIES = 10
 
 _VALID_RETRIEVAL_METHODS = {"vector_search", "full_text", "hybrid", "tree_search"}
 
-_VALID_CONTEXT_MODES = ("text", "image")
+_VALID_CONTEXT_MODES = CONTEXT_MODES  # "text", "image" or "auto"
 
 _VALID_CITATION_GRANULARITIES = ("item", "page")
 

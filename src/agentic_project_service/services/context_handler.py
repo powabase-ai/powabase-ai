@@ -13,7 +13,7 @@ import uuid
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +26,8 @@ from .settings_registry import get_setting
 from ..models.tenant import ContextHandlerStatus
 from .knowledge_search import (
     CITATION_GRANULARITIES,
+    CONTEXT_MODES,
+    IMAGE_CONTEXT_MODES,
     PageCitations,
     _coerce_kb_config,
     _is_structural_item,
@@ -275,6 +277,7 @@ def _resolve_page_images(
     db_session: Session,
     items: list[RetrievedItem],
     delivery_mode: str = "base64",
+    visual_only_kbs: frozenset[str] = frozenset(),
 ) -> dict[str, list[dict]]:
     """
     Resolve page images for retrieved items from image derivatives.
@@ -286,6 +289,10 @@ def _resolve_page_images(
         db_session: SQLAlchemy session
         items: Retrieved items that need image resolution
         delivery_mode: "url" (signed URLs) or "base64" (inline data)
+        visual_only_kbs: Knowledge bases in ``context_mode: "auto"``. Their
+            items need only the pages whose image record is not flagged as
+            a text page (``visual`` is not ``False``): a page flagged as
+            carrying information its text misses, or not classified yet.
 
     Returns:
         Mapping of source_id -> [{"page": N, "content": url_or_base64}, ...]
@@ -305,12 +312,22 @@ def _resolve_page_images(
     #   - At least one item lacks page metadata: conservatively fetch every
     #     image record for that source (preserves the previous behavior for
     #     unforeseen item shapes).
+    #
+    # Items of an auto knowledge base (``visual_only_kbs``) go in their own
+    # set: they need only the pages not flagged as text pages, and an auto
+    # item without pages (a whole document) needs none -- it is shown as text.
     needed_pages: dict[str, set[int]] = {}
     fetch_all_for: set[str] = set()
+    visual_pages: dict[str, set[int]] = {}
+    # Sources with an item that wants every kind of page (not auto).
+    any_page_sources: set[str] = set()
     for item in items:
         sid = item.source_id
         if not sid:
             continue
+        visual_only = item.knowledge_base_id in visual_only_kbs
+        if not visual_only:
+            any_page_sources.add(sid)
         if _is_structural_item(item):
             # Structural items (e.g. a graph_index document outline) have no
             # pages by construction. Counting them here would put their source
@@ -319,8 +336,10 @@ def _resolve_page_images(
             continue
         item_pages = _pages_for_item(item)
         if item_pages:
-            needed_pages.setdefault(sid, set()).update(item_pages)
-        else:
+            (visual_pages if visual_only else needed_pages).setdefault(sid, set()).update(
+                item_pages
+            )
+        elif not visual_only:
             fetch_all_for.add(sid)
 
     # Batch-fetch source derivatives
@@ -334,18 +353,33 @@ def _resolve_page_images(
     # Build source_id -> image derivative records, filtered to the pages each
     # source actually needs (unless we're falling back to "all" for that source).
     source_derivs: dict[str, list[dict]] = {}
+    # (source_id, page) asked for by auto items only: if its image fails to
+    # load it is listed without content, so the formatter can tell a flagged
+    # page that failed from a text page.
+    auto_only: set[tuple[str, int]] = set()
     for row in rows:
         sid = str(row[0])
         derivs = row[1] or {}
         image_records = derivs.get("image", [])
         if not image_records:
             continue
-        if sid in fetch_all_for or sid not in needed_pages:
+        if sid in fetch_all_for or (
+            sid in any_page_sources and sid not in needed_pages and sid not in visual_pages
+        ):
             # Fall back to fetching every image for this source.
             source_derivs[sid] = image_records
         else:
-            wanted = needed_pages[sid]
-            source_derivs[sid] = [rec for rec in image_records if rec.get("page") in wanted]
+            wanted = needed_pages.get(sid, set())
+            wanted_visual = visual_pages.get(sid, set())
+            picked = []
+            for rec in image_records:
+                if rec.get("page") in wanted:
+                    picked.append(rec)
+                elif _shown_as_image(rec) and rec.get("page") in wanted_visual:
+                    picked.append(rec)
+                    auto_only.add((sid, rec.get("page")))
+            if picked:
+                source_derivs[sid] = picked
 
     if not source_derivs:
         return {}
@@ -413,6 +447,10 @@ def _resolve_page_images(
                     )
             except Exception as e:
                 logger.warning(f"Failed to resolve image for source {sid} page {page}: {e}")
+                if (sid, page) in auto_only:
+                    resolved.append(
+                        {"page": page, "content": None, "format": fmt, "storage_path": storage_path}
+                    )
 
         if resolved:
             result[sid] = resolved
@@ -428,6 +466,16 @@ PAGE_TEXT_MAX_PAGES_PER_HIT = 20
 # At most this many page texts are downloaded for one search; a hit whose
 # pages are not all loaded keeps its item label.
 PAGE_TEXT_MAX_PAGES_PER_SEARCH = 60
+
+
+def _shown_as_image(image_record: dict) -> bool:
+    """Auto mode: is this page shown as its image?
+
+    Yes unless page classification flagged it as a text page (``visual`` is
+    ``False``). A page not classified yet, or whose classification failed,
+    is shown as its image: the safe side, as in image mode.
+    """
+    return image_record.get("visual") is not False
 
 
 class PageTextLoader:
@@ -450,11 +498,16 @@ class PageTextLoader:
         self._cap_logged = False
         self._over_limit_logged: set[str] = set()
 
-    def prefetch(self, items: list[RetrievedItem]) -> dict[str, dict[int, str]]:
+    def prefetch(
+        self,
+        items: list[RetrievedItem],
+        skip_pages: Mapping[str, Collection[int]] | None = None,
+    ) -> dict[str, dict[int, str]]:
         """Load the pages of the items, in parallel (for text-mode hits).
 
         Items come in rank order; under the per-search cap the pages of better
-        ranked hits are loaded first.
+        ranked hits are loaded first. Pages in ``skip_pages`` (source_id ->
+        pages: an auto hit's pages shown as images) are not loaded.
         """
         wanted: list[tuple[str, int]] = []
         for item in items:
@@ -462,7 +515,8 @@ class PageTextLoader:
                 continue
             pages = _pages_for_item(item)
             if pages and self._within_hit_limit(item.source_id, pages):
-                wanted.extend((item.source_id, p) for p in sorted(pages))
+                skip = (skip_pages or {}).get(item.source_id, ())
+                wanted.extend((item.source_id, p) for p in sorted(pages) if p not in skip)
         self._fetch(wanted)
         result: dict[str, dict[int, str]] = {}
         for sid, page in wanted:
@@ -1128,7 +1182,7 @@ def execute_retrieval(
     # POST /context-handlers strip it from caller input, so attached and
     # preload knowledge bases keep their stored mode.
     for kb_config in knowledge_base_configs:
-        if kb_config.get(RUNTIME_CONTEXT_MODE_KEY) in ("text", "image"):
+        if kb_config.get(RUNTIME_CONTEXT_MODE_KEY) in CONTEXT_MODES:
             per_kb_context_mode[kb_config["id"]] = kb_config[RUNTIME_CONTEXT_MODE_KEY]
 
     logger.info(
@@ -1136,20 +1190,24 @@ def execute_retrieval(
         {kb_id: mode for kb_id, mode in per_kb_context_mode.items()},
     )
 
-    any_image_mode = "image" in per_kb_context_mode.values()
+    any_image_mode = any(mode in IMAGE_CONTEXT_MODES for mode in per_kb_context_mode.values())
     logger.info("any_image_mode=%s", any_image_mode)
+    # Auto-mode KBs: only their pages flagged as needing the image are images.
+    auto_kbs = frozenset(kb for kb, mode in per_kb_context_mode.items() if mode == "auto")
 
     source_image_map: dict[str, list[dict]] = {}
     image_delivery = get_setting("DEFAULT_IMAGE_DELIVERY")
     if any_image_mode:
-        # Only resolve for items from image-mode KBs
+        # Only resolve for items from image- and auto-mode KBs
         image_items = [
-            item for item in all_items if per_kb_context_mode.get(item.knowledge_base_id) == "image"
+            item
+            for item in all_items
+            if per_kb_context_mode.get(item.knowledge_base_id) in IMAGE_CONTEXT_MODES
         ]
         logger.info("Image mode active, resolving page images for %d items", len(image_items))
-        # Use image_delivery from the first image-mode KB's config
+        # Use image_delivery from the first image- or auto-mode KB's config
         for kb_id, mode in per_kb_context_mode.items():
-            if mode == "image":
+            if mode in IMAGE_CONTEXT_MODES:
                 image_delivery = kb_retrieval_configs.get(kb_id, {}).get(
                     "image_delivery", get_setting("DEFAULT_IMAGE_DELIVERY")
                 )
@@ -1167,8 +1225,11 @@ def execute_retrieval(
             except Exception as e:
                 logger.warning(f"URL delivery viability check failed, falling back to base64: {e}")
                 image_delivery = "base64"
+        # Passed only when there is one, so a resolver without the parameter
+        # (an older stub) still serves image mode.
+        visual_only = {"visual_only_kbs": auto_kbs} if auto_kbs else {}
         source_image_map = _resolve_page_images(
-            db_session, image_items, delivery_mode=image_delivery
+            db_session, image_items, delivery_mode=image_delivery, **visual_only
         )
         source_ids_needed = list({item.source_id for item in image_items if item.source_id})
         logger.info(
@@ -1183,7 +1244,7 @@ def execute_retrieval(
     page_kbs: frozenset[str] = frozenset()
     if register_items is not None and register_page is not None:
         page_kbs = _page_granularity_kbs(knowledge_base_configs, kb_retrieval_configs)
-    image_page_kbs = {kb for kb in page_kbs if per_kb_context_mode.get(kb) == "image"}
+    image_page_kbs = {kb for kb in page_kbs if per_kb_context_mode.get(kb) in IMAGE_CONTEXT_MODES}
     if image_page_kbs and not tool_results_keep_images_in_place():
         # Their labels would reach the model apart from their images.
         _log_image_page_fallback()
@@ -1192,7 +1253,8 @@ def execute_retrieval(
     if page_kbs and any(item.knowledge_base_id in page_kbs for item in all_items):
         # Text-mode page hits show their page texts, so those are loaded up
         # front, in parallel; image-mode hits load a page's text only when it
-        # is shown as text (a fallback).
+        # is shown as text (a fallback). Auto-mode hits load the texts of
+        # their pages that have no image to show, up front too.
         loader = PageTextLoader(db_session)
         text_page_items = [
             item
@@ -1200,6 +1262,12 @@ def execute_retrieval(
             if item.knowledge_base_id in page_kbs
             and per_kb_context_mode.get(item.knowledge_base_id) != "image"
         ]
+        prefetch_options = {}
+        if auto_kbs & page_kbs:
+            prefetch_options["skip_pages"] = {
+                sid: {img.get("page") for img in images if img.get("content")}
+                for sid, images in source_image_map.items()
+            }
 
         def _register_item_fallback(item: RetrievedItem) -> int:
             logger.debug("Page-cited hit %s shown by its item label", item.item_id)
@@ -1212,7 +1280,9 @@ def execute_retrieval(
             knowledge_base_ids=page_kbs,
             register_page=register_page,
             register_item=_register_item_fallback,
-            page_texts=loader.prefetch(text_page_items) if text_page_items else {},
+            page_texts=(
+                loader.prefetch(text_page_items, **prefetch_options) if text_page_items else {}
+            ),
             load_page_texts=loader.load,
         )
         item_positions = [
@@ -1338,7 +1408,8 @@ def execute_retrieval(
             # empty-pages branch below would attach every image of a source
             # that real hits already cover precisely.
             if source_id and source_id in source_image_map and not _is_structural_meta(meta):
-                source_images = source_image_map[source_id]
+                # A failed flagged page is listed without content (auto mode).
+                source_images = [img for img in source_image_map[source_id] if img.get("content")]
                 if pages:
                     matched = [img for img in source_images if img.get("page") in pages]
                 else:

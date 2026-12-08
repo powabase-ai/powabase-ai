@@ -275,8 +275,9 @@ def update_source_extraction_result(
     *task_id*, when it now belongs to another task: a re-extract dispatched
     during this run owns it, and this run's result must not stand in for it.
 
-    Clears the interruption marker and the partial page-image flag: both
-    describe an earlier run.
+    Clears the interruption marker, the partial page-image flag and any page
+    classification claim (``tasks/page_visuals.py``): all describe an
+    earlier run. The new image records carry no classification flags.
     """
     result = db.session.execute(
         text(f"""
@@ -287,7 +288,8 @@ def update_source_extraction_result(
                                  - 'extraction_interruptions'
                                  - 'extraction_unattributed_interruptions'
                                  - 'extraction_interrupted_task'
-                                 - 'page_images_incomplete')
+                                 - 'page_images_incomplete'
+                                 - 'page_visuals')
                                 || CAST(:auto_metadata AS jsonb),
                 error_message = :error_message,
                 updated_at = NOW()
