@@ -2992,14 +2992,30 @@ def format_items_as_context(
             )
             pages_without_image.extend({"index": idx, "page": p} for p in pages)
 
-        def _show_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
-            """After a hit's images, its pages without an image, by their text."""
+        def _show_pages_without_image(
+            idx: int, item: RetrievedItem, pages: list[int], kb_mode: str = "image"
+        ) -> None:
+            """After a hit's images, its pages without an image, by their text.
+
+            In auto mode these are the hit's text pages: when their page texts
+            cannot be loaded (over the per-hit or per-search page-text limit,
+            or a failed download) the hit's own text stands in for them, so
+            they are not dropped.
+            """
             unseen = [p for p in pages if (item.source_id, p) not in page_shown]
             if not unseen:
                 return
             pieces = _page_pieces(item, unseen)
             if pieces is not None:
                 _include_pieces(idx, item, pieces)
+            elif kb_mode == "auto" and (item.text or "").strip():
+                logger.warning(
+                    "[format_items_as_context] Auto mode: page texts of source %s page(s) %s "
+                    "not loaded; the hit's text is shown for them",
+                    item.source_id,
+                    unseen,
+                )
+                _include_pieces(idx, item, _item_text_piece(item))
 
         def _emit_page_item(idx: int, item: RetrievedItem, kb_mode: str) -> bool:
             """Show a page-mode hit; False when the budget ran out."""
@@ -3011,6 +3027,8 @@ def format_items_as_context(
                 kb_mode in IMAGE_CONTEXT_MODES
                 and item.source_id in (source_image_map or {})
                 and not _is_structural_item(item)
+                # Auto mode: a hit without pages (a whole document) is text.
+                and (pages or kb_mode != "auto")
             ):
                 source_images = (source_image_map or {}).get(item.source_id, [])
                 matched_images = (
@@ -3029,8 +3047,13 @@ def format_items_as_context(
                 with_image = {img.get("page") for img in source_images if img.get("content")}
                 without_image = [p for p in pages if p not in with_image]
                 if kb_mode == "image":
-                    # In auto mode a page without an image is a text page.
                     _note_pages_without_image(idx, item, without_image)
+                else:
+                    # In auto mode a page without an image is a text page,
+                    # unless it was flagged and its image failed to load (the
+                    # caller lists it without content).
+                    failed = {img.get("page") for img in source_images if not img.get("content")}
+                    _note_pages_without_image(idx, item, [p for p in without_image if p in failed])
 
                 if new_images:
                     item_tokens = sum(
@@ -3080,7 +3103,7 @@ def format_items_as_context(
                             )
                     estimated_tokens += item_tokens
                     included_indices.add(idx)
-                    _show_pages_without_image(idx, item, without_image)
+                    _show_pages_without_image(idx, item, without_image, kb_mode)
                     return True
 
                 if matched_images and not unseen_images:
@@ -3094,7 +3117,7 @@ def format_items_as_context(
                     ]
                     if not _include_pieces(idx, item, pieces):
                         return False
-                    _show_pages_without_image(idx, item, without_image)
+                    _show_pages_without_image(idx, item, without_image, kb_mode)
                     return True
 
             # No page image to attach, text mode, or a document outline: the
@@ -3131,13 +3154,21 @@ def format_items_as_context(
                             break
                         continue
 
+                    pages = _pages_for_item(item)
                     if (
                         kb_mode in IMAGE_CONTEXT_MODES
                         and item.source_id in (source_image_map or {})
                         and not _is_structural_item(item)
+                        # Auto mode: a hit without pages (a whole document) is text.
+                        and (pages or kb_mode != "auto")
                     ):
-                        pages = _pages_for_item(item)
-                        source_images = (source_image_map or {}).get(item.source_id, [])
+                        source_images = [
+                            img
+                            for img in (source_image_map or {}).get(item.source_id, [])
+                            # Auto mode: a flagged page whose image failed to load
+                            # is listed without content; it is read as text.
+                            if img.get("content") or kb_mode != "auto"
+                        ]
                         matched_images = (
                             [img for img in source_images if img.get("page") in pages]
                             if pages
@@ -3293,13 +3324,21 @@ def format_items_as_context(
             for i, item in enumerate(items):
                 kb_mode = (per_kb_context_mode or {}).get(item.knowledge_base_id, "text")
 
+                pages = _pages_for_item(item)
                 if (
                     kb_mode in IMAGE_CONTEXT_MODES
                     and item.source_id in (source_image_map or {})
                     and not _is_structural_item(item)
+                    # Auto mode: a hit without pages (a whole document) is text.
+                    and (pages or kb_mode != "auto")
                 ):
-                    pages = _pages_for_item(item)
-                    source_images = (source_image_map or {}).get(item.source_id, [])
+                    source_images = [
+                        img
+                        for img in (source_image_map or {}).get(item.source_id, [])
+                        # Auto mode: a flagged page whose image failed to load
+                        # is listed without content; it is read as text.
+                        if img.get("content") or kb_mode != "auto"
+                    ]
                     matched_images = (
                         [img for img in source_images if img.get("page") in pages]
                         if pages
@@ -3458,7 +3497,11 @@ def format_items_as_context(
             "items_included_as_text": len(overflow_indices),
             "overflow_text_token_limit": overflow_limit,
             "overflow_text_tokens_used": overflow_tokens,
-            "context_mode": "image",
+            "context_mode": (
+                "auto"
+                if {m for m in per_kb_context_mode.values() if m in IMAGE_CONTEXT_MODES} == {"auto"}
+                else "image"
+            ),
             "format_mode": "grouped" if group_by_document else "flat",
             "image_refs": image_refs,
         }

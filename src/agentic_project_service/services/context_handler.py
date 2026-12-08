@@ -314,11 +314,11 @@ def _resolve_page_images(
     #     unforeseen item shapes).
     #
     # Items of an auto knowledge base (``visual_only_kbs``) go in their own
-    # sets: they need only the pages not flagged as text pages.
+    # set: they need only the pages not flagged as text pages, and an auto
+    # item without pages (a whole document) needs none -- it is shown as text.
     needed_pages: dict[str, set[int]] = {}
     fetch_all_for: set[str] = set()
     visual_pages: dict[str, set[int]] = {}
-    fetch_visual_for: set[str] = set()
     # Sources with an item that wants every kind of page (not auto).
     any_page_sources: set[str] = set()
     for item in items:
@@ -339,8 +339,8 @@ def _resolve_page_images(
             (visual_pages if visual_only else needed_pages).setdefault(sid, set()).update(
                 item_pages
             )
-        else:
-            (fetch_visual_for if visual_only else fetch_all_for).add(sid)
+        elif not visual_only:
+            fetch_all_for.add(sid)
 
     # Batch-fetch source derivatives
     placeholders = ", ".join(f":sid_{i}" for i in range(len(source_ids)))
@@ -353,6 +353,10 @@ def _resolve_page_images(
     # Build source_id -> image derivative records, filtered to the pages each
     # source actually needs (unless we're falling back to "all" for that source).
     source_derivs: dict[str, list[dict]] = {}
+    # (source_id, page) asked for by auto items only: if its image fails to
+    # load it is listed without content, so the formatter can tell a flagged
+    # page that failed from a text page.
+    auto_only: set[tuple[str, int]] = set()
     for row in rows:
         sid = str(row[0])
         derivs = row[1] or {}
@@ -360,27 +364,22 @@ def _resolve_page_images(
         if not image_records:
             continue
         if sid in fetch_all_for or (
-            sid not in needed_pages and sid not in visual_pages and sid not in fetch_visual_for
+            sid in any_page_sources and sid not in needed_pages and sid not in visual_pages
         ):
-            # Fall back to fetching every image for this source (only its
-            # flagged ones when only auto items asked for it).
-            source_derivs[sid] = (
-                image_records
-                if sid in any_page_sources
-                else [rec for rec in image_records if _shown_as_image(rec)]
-            )
+            # Fall back to fetching every image for this source.
+            source_derivs[sid] = image_records
         else:
             wanted = needed_pages.get(sid, set())
             wanted_visual = visual_pages.get(sid, set())
-            source_derivs[sid] = [
-                rec
-                for rec in image_records
-                if rec.get("page") in wanted
-                or (
-                    _shown_as_image(rec)
-                    and (sid in fetch_visual_for or rec.get("page") in wanted_visual)
-                )
-            ]
+            picked = []
+            for rec in image_records:
+                if rec.get("page") in wanted:
+                    picked.append(rec)
+                elif _shown_as_image(rec) and rec.get("page") in wanted_visual:
+                    picked.append(rec)
+                    auto_only.add((sid, rec.get("page")))
+            if picked:
+                source_derivs[sid] = picked
 
     if not source_derivs:
         return {}
@@ -448,6 +447,10 @@ def _resolve_page_images(
                     )
             except Exception as e:
                 logger.warning(f"Failed to resolve image for source {sid} page {page}: {e}")
+                if (sid, page) in auto_only:
+                    resolved.append(
+                        {"page": page, "content": None, "format": fmt, "storage_path": storage_path}
+                    )
 
         if resolved:
             result[sid] = resolved

@@ -9,10 +9,29 @@ indexed before. It never fails indexing: it runs after it, on its own, and a
 page it cannot classify keeps no flag (shown as its image).
 
 One run per source at a time: a run claims the source under
-``auto_metadata.page_visuals`` (``status: "running"``); a claim older than
-``CLAIM_STALE_AFTER`` is taken over (a worker that died). The flags are
-written under a row lock, merged by image storage path, so a run never
-overwrites a newer extraction's records.
+``auto_metadata.page_visuals`` (``status: "running"``), recording the
+extraction it read (``auto_metadata.extracted_at``). Results are stored
+``BATCH_PAGES`` pages at a time, each store under a row lock and only while
+the run still holds the claim for the same extraction; every store is also
+the claim's heartbeat. A claim whose heartbeat is older than
+``CLAIM_STALE_AFTER`` (a worker that died), or that was taken for another
+extraction, is taken over. A re-extraction drops the claim
+(``tasks/extraction.py``), so a run still classifying the old pages stores
+nothing more: page image paths are reused across extractions, so the paths
+alone cannot tell old records from new ones.
+
+No transaction is held while pages are classified: a run can take long.
+
+The task runs on the default queue, like indexing and enrichment (the
+service has no separate queues). One task per source keeps a large backfill
+interleaved with indexing work rather than ahead of it, and a provider that
+keeps failing stops a source's run after a few pages
+(``MAX_CONSECUTIVE_FAILURES``).
+
+A source shared by several auto knowledge bases is classified once, with the
+classifier of the knowledge base that queued it first. A source that was
+being indexed when its knowledge base switched to auto is classified by the
+next backfill (``POST .../page-visuals``).
 """
 
 from __future__ import annotations
@@ -42,8 +61,12 @@ from ..services.storage import get_storage
 logger = logging.getLogger(__name__)
 
 AUTO_CONTEXT_MODE = "auto"
-# A running claim older than this belongs to a worker that died.
-CLAIM_STALE_AFTER = timedelta(hours=2)
+# Pages classified between two stores (and two heartbeats).
+BATCH_PAGES = 25
+# A running claim whose heartbeat is older than this belongs to a worker that
+# died. Well above one batch: MAX_CONSECUTIVE_FAILURES bounds a batch against
+# a hanging provider.
+CLAIM_STALE_AFTER = timedelta(minutes=30)
 
 
 def _now() -> datetime:
@@ -52,18 +75,25 @@ def _now() -> datetime:
 
 def claim_source(source_id: str, run_id: str) -> dict | None:
     """Claim a source for classification; its derivatives, or None when
-    another live run holds it (or the source does not exist)."""
-    state = {"status": "running", "run_id": run_id, "started_at": _now().isoformat()}
+    another live run holds it for the current extraction (or the source does
+    not exist)."""
+    now = _now().isoformat()
+    state = {"status": "running", "run_id": run_id, "started_at": now, "heartbeat_at": now}
     row = db.session.execute(
         text(f"""
             UPDATE "{AI_SCHEMA}".sources
             SET auto_metadata = jsonb_set(
                 COALESCE(auto_metadata, '{{}}'::jsonb), '{{page_visuals}}',
-                CAST(:state AS jsonb))
+                CAST(:state AS jsonb)
+                || jsonb_build_object('extracted_at', auto_metadata -> 'extracted_at'))
             WHERE id = :id
               AND NOT (
                 COALESCE(auto_metadata #>> '{{page_visuals,status}}', '') = 'running'
-                AND (auto_metadata #>> '{{page_visuals,started_at}}')::timestamptz > :stale
+                AND COALESCE(auto_metadata #>> '{{page_visuals,heartbeat_at}}',
+                             auto_metadata #>> '{{page_visuals,started_at}}')::timestamptz
+                    > :stale
+                AND (auto_metadata #> '{{page_visuals,extracted_at}}')
+                    IS NOT DISTINCT FROM (auto_metadata -> 'extracted_at')
               )
             RETURNING derivatives
         """),
@@ -73,55 +103,78 @@ def claim_source(source_id: str, run_id: str) -> dict | None:
     return (row[0] or {}) if row is not None else None
 
 
-def store_results(source_id: str, run_id: str, results: dict, stats: dict) -> None:
-    """Write the flags onto the source's current image records and release
-    the claim (if this run still holds it), in one transaction."""
+def _locked_if_ours(source_id: str, run_id: str) -> tuple[dict, dict] | None:
+    """The source's derivatives and auto_metadata, row-locked, while this run
+    still holds the claim for the source's current extraction; else None
+    (and nothing locked)."""
     row = db.session.execute(
-        text(f'SELECT derivatives FROM "{AI_SCHEMA}".sources WHERE id = :id FOR UPDATE'),
+        text(
+            f'SELECT derivatives, auto_metadata FROM "{AI_SCHEMA}".sources '
+            "WHERE id = :id FOR UPDATE"
+        ),
         {"id": source_id},
     ).fetchone()
     if row is None:
         db.session.rollback()
-        return
-    merged = merge_page_visuals(row[0] or {}, results)
-    state = {"status": "done", "run_id": run_id, "finished_at": _now().isoformat(), **stats}
+        return None
+    derivatives, auto_metadata = row[0] or {}, row[1] or {}
+    claim = auto_metadata.get("page_visuals") or {}
+    if claim.get("run_id") != run_id or claim.get("extracted_at") != auto_metadata.get(
+        "extracted_at"
+    ):
+        db.session.rollback()
+        return None
+    return derivatives, auto_metadata
+
+
+def store_batch(source_id: str, run_id: str, results: dict) -> bool:
+    """Write a batch's flags onto the source's image records and beat the
+    claim's heartbeat, in one transaction. False (nothing written) when the
+    run no longer holds the claim for the source's current extraction."""
+    held = _locked_if_ours(source_id, run_id)
+    if held is None:
+        logger.info("Page classification of source %s is stale; its results are dropped", source_id)
+        return False
+    derivatives, _ = held
+    params = {"id": source_id, "now": json.dumps(_now().isoformat())}
+    set_derivatives = ""
+    if results:
+        set_derivatives = "derivatives = CAST(:derivatives AS jsonb),"
+        params["derivatives"] = json.dumps(merge_page_visuals(derivatives, results))
     db.session.execute(
         text(f"""
             UPDATE "{AI_SCHEMA}".sources
-            SET derivatives = CAST(:derivatives AS jsonb),
-                auto_metadata = CASE
-                    WHEN COALESCE(auto_metadata #>> '{{page_visuals,run_id}}', '') = :run_id
-                    THEN jsonb_set(COALESCE(auto_metadata, '{{}}'::jsonb), '{{page_visuals}}',
-                                   CAST(:state AS jsonb))
-                    ELSE auto_metadata
-                END
+            SET {set_derivatives}
+                auto_metadata = jsonb_set(auto_metadata, '{{page_visuals,heartbeat_at}}',
+                                          CAST(:now AS jsonb))
             WHERE id = :id
         """),
-        {
-            "id": source_id,
-            "derivatives": json.dumps(merged),
-            "state": json.dumps(state),
-            "run_id": run_id,
-        },
+        params,
     )
     db.session.commit()
+    return True
 
 
-def release_claim(source_id: str, run_id: str, error: str) -> None:
-    """Mark this run's claim failed (the pages stay unclassified)."""
-    state = {
-        "status": "failed",
+def finish_claim(source_id: str, run_id: str, state: dict) -> None:
+    """Record how the run ended (if it still holds the claim)."""
+    held = _locked_if_ours(source_id, run_id)
+    if held is None:
+        return
+    _, auto_metadata = held
+    claim = auto_metadata.get("page_visuals") or {}
+    final = {
+        **state,
         "run_id": run_id,
+        "extracted_at": claim.get("extracted_at"),
         "finished_at": _now().isoformat(),
-        "error": error[:200],
     }
     db.session.execute(
         text(f"""
             UPDATE "{AI_SCHEMA}".sources
             SET auto_metadata = jsonb_set(auto_metadata, '{{page_visuals}}', CAST(:state AS jsonb))
-            WHERE id = :id AND auto_metadata #>> '{{page_visuals,run_id}}' = :run_id
+            WHERE id = :id
         """),
-        {"id": source_id, "state": json.dumps(state), "run_id": run_id},
+        {"id": source_id, "state": json.dumps(final)},
     )
     db.session.commit()
 
@@ -149,23 +202,35 @@ def run_classification(
         model, effort = classifier_options(_kb_retrieval_config(knowledge_base_id))
         ask = partial(classify_with_model, model=model, reasoning_effort=effort)
         with cached_byok_resolver():
-            results, stats = classify_pages(
+            # Nothing stays open while pages are classified (minutes or more):
+            # the reads above began a transaction; end it and hand the
+            # connection back. Each batch store opens its own.
+            db.session.commit()
+            db.session.close()
+            _results, stats = classify_pages(
                 derivatives,
                 get_storage(),
                 ask,
                 concurrency=get_setting("PAGE_VISUAL_CONCURRENCY"),
                 force=force,
+                batch_size=BATCH_PAGES,
+                on_batch=lambda batch: store_batch(source_id, run_id, batch),
             )
-        store_results(source_id, run_id, results, stats)
     except Exception as e:
         db.session.rollback()
         logger.exception("Page classification of source %s failed", source_id)
         try:
-            release_claim(source_id, run_id, type(e).__name__)
+            finish_claim(source_id, run_id, {"status": "failed", "error": type(e).__name__})
         except Exception:
             db.session.rollback()
             logger.warning("Could not release the page classification claim of %s", source_id)
         return {"status": "error", "error": type(e).__name__}
+    if stats["stopped"]:
+        return {"status": "stale", "source_id": source_id, **stats}
+    state = {"status": "done", "model": model, **stats}
+    if stats["aborted"]:
+        state["error"] = f"the classifier failed {stats['failed']} pages in a row"
+    finish_claim(source_id, run_id, state)
     logger.info("Page classification of source %s (%s): %s", source_id, model, json.dumps(stats))
     return {"status": "success", "source_id": source_id, "model": model, **stats}
 
@@ -202,10 +267,10 @@ def _running(auto_metadata: dict) -> bool:
     if state.get("status") != "running":
         return False
     try:
-        started = datetime.fromisoformat(state.get("started_at"))
+        beat = datetime.fromisoformat(state.get("heartbeat_at") or state.get("started_at"))
     except (TypeError, ValueError):
         return False
-    return started > _now() - CLAIM_STALE_AFTER
+    return beat > _now() - CLAIM_STALE_AFTER
 
 
 def dispatch_kb_page_visuals(knowledge_base_id: str, *, force: bool = False) -> int:
@@ -227,11 +292,33 @@ def dispatch_kb_page_visuals(knowledge_base_id: str, *, force: bool = False) -> 
 
 
 def kb_page_visuals_status(knowledge_base_id: str) -> dict:
-    """How the pages of the KB's indexed sources are classified."""
-    totals = {"sources": 0, "pages": 0, "visual": 0, "text": 0, "unclassified": 0, "running": 0}
+    """How the pages of the KB's indexed sources are classified.
+
+    ``failed_pages``: pages the last run of each source could not classify;
+    ``failed_sources``: sources whose last run failed or was stopped by
+    consecutive failures; ``last_error``: the latest such error.
+    """
+    totals = {
+        "sources": 0,
+        "pages": 0,
+        "visual": 0,
+        "text": 0,
+        "unclassified": 0,
+        "running": 0,
+        "failed_pages": 0,
+        "failed_sources": 0,
+    }
+    last_error, last_at = None, ""
     for _source_id, derivatives, auto_metadata in _kb_sources(knowledge_base_id):
         totals["sources"] += 1
         for key, value in count_page_visuals(derivatives).items():
             totals[key] += value
         totals["running"] += int(_running(auto_metadata))
-    return totals
+        state = (auto_metadata or {}).get("page_visuals") or {}
+        if state.get("status") in ("done", "failed"):
+            totals["failed_pages"] += int(state.get("failed") or 0)
+            if state.get("error"):
+                totals["failed_sources"] += 1
+                if (state.get("finished_at") or "") >= last_at:
+                    last_error, last_at = state["error"], state.get("finished_at") or ""
+    return {**totals, "last_error": last_error}

@@ -12,14 +12,15 @@ record in ``ai.sources.derivatives["image"]``:
     classified yet, or classification failed. Auto mode shows such a page as
     its image (the safe side, as in image mode).
 ``visual_category``
-    Why: ``picture`` or ``little_text`` (by rule), one of ``CATEGORIES`` (by
+    Why: ``picture`` (by rule), one of ``CATEGORIES`` (by
     the model), or ``text`` when the page does not need its image.
 ``visual_by``
     ``rule`` or ``model``.
 
 The rule runs first and needs no model call: a page whose extracted text
-marks a picture (an OCR image placeholder) and holds little other text, or a
-page with almost no text at all, needs its image. Every other page is shown,
+marks a picture (an OCR image placeholder) and holds little other text needs
+its image. Every other page -- a page with almost no text too, which may be
+blank or an unread scan -- is shown,
 with its extracted text, to a vision model (``PAGE_VISUAL_MODEL``, or the
 knowledge base's ``retrieval_config.page_visuals.model``), which answers yes
 or no and a category. A failed call leaves the page unclassified; it never
@@ -37,13 +38,14 @@ import contextvars
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 from .llm_call import with_llm_key
-from .settings_registry import get_setting
+from .settings_registry import SETTINGS_REGISTRY, get_setting
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +64,6 @@ CATEGORIES = (
 # The category of a page that does not need its image.
 TEXT_CATEGORY = "text"
 
-# A page with less extracted text than this (after OCR placeholders are
-# removed) needs its image: whatever it shows, the text does not.
-MIN_TEXT_CHARS = 30
 # A page marked as a picture by the OCR needs its image, without a model
 # call, when the rest of its text is shorter than this: a photo or figure
 # page with a caption. With more text (a logo on a letter) the model decides.
@@ -74,6 +73,11 @@ MAX_TEXT_CHARS = 6000
 # The model's reply is a short JSON object; the room is for reasoning models.
 MAX_OUTPUT_TOKENS = 4000
 CALL_TIMEOUT_SECONDS = 120
+# Retries of one call (litellm), on top of the first attempt.
+CALL_RETRIES = 1
+# This many failed pages in a row stop a source's run (provider down, or a
+# model that refuses images): each further page would cost a timeout.
+MAX_CONSECUTIVE_FAILURES = 5
 
 # OCR picture placeholders: Mistral OCR's "![img-0.jpeg]" (with its "(url)"
 # when not annotated) followed by its annotation "**{"image_type": ...}**",
@@ -128,10 +132,11 @@ def classify_by_rule(page_text: str | None) -> PageVisual | None:
     """A page that needs its image by rule, or None to ask the model."""
     rest, pictures = _strip_pictures(page_text or "")
     rest_chars = len(re.sub(r"\s+", "", rest))
-    if rest_chars < MIN_TEXT_CHARS:
-        return PageVisual(True, "picture" if pictures else "little_text", "rule")
     if pictures and rest_chars < PICTURE_PAGE_MAX_TEXT_CHARS:
         return PageVisual(True, "picture", "rule")
+    # A page with almost no text and no picture placeholder is a blank page or
+    # a scan the OCR could not read: only the model can tell which, and a
+    # blank page should not be sent as an image.
     return None
 
 
@@ -221,7 +226,7 @@ def classify_with_model(
                 max_tokens=MAX_OUTPUT_TOKENS,
                 drop_params=True,
                 timeout=CALL_TIMEOUT_SECONDS,
-                num_retries=2,
+                num_retries=CALL_RETRIES,
                 metadata={"stage": "page_visuals"},
                 api_key=api_key,
                 **extra,
@@ -262,6 +267,21 @@ def page_visuals_config_error(retrieval_config: Mapping[str, Any]) -> str | None
         value = block.get(key)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             return f"retrieval_config.page_visuals.{key} must be a non-empty string"
+    # The same choices as the project settings: a text-only model or a
+    # mistyped effort would make every call fail, and the KB would quietly
+    # show every page as an image.
+    model = block.get("model")
+    if model is not None and model not in SETTINGS_REGISTRY["PAGE_VISUAL_MODEL"].choices:
+        return (
+            "retrieval_config.page_visuals.model must be a vision model from "
+            "PAGE_VISUAL_MODEL's choices"
+        )
+    efforts = [c for c in SETTINGS_REGISTRY["PAGE_VISUAL_REASONING_EFFORT"].choices if c]
+    effort = block.get("reasoning_effort")
+    if effort is not None and effort not in efforts:
+        return "retrieval_config.page_visuals.reasoning_effort must be one of: " + ", ".join(
+            efforts
+        )
     return None
 
 
@@ -280,7 +300,10 @@ def classify_pages(
     *,
     concurrency: int = 4,
     force: bool = False,
-) -> tuple[dict[str, PageVisual], dict[str, int]]:
+    batch_size: int | None = None,
+    on_batch: Callable[[dict[str, PageVisual]], bool] | None = None,
+    max_consecutive_failures: int = MAX_CONSECUTIVE_FAILURES,
+) -> tuple[dict[str, PageVisual], dict[str, Any]]:
     """Classify a source's page images.
 
     ``ask(image_bytes, format, page_text)`` is the model call. Pages already
@@ -288,6 +311,14 @@ def classify_pages(
     ``storage_path`` (failed pages have none) and counts. Never raises for a
     page: a page whose text or image cannot be loaded, or whose model call
     fails, is counted as failed and left unclassified.
+
+    Pages are classified ``batch_size`` at a time (default: all at once);
+    ``on_batch(results)`` gets each batch's results as it finishes, and
+    returning ``False`` stops the run (``stopped``). After
+    ``max_consecutive_failures`` failed pages in a row the run stops too
+    (``aborted``): the provider is down or the model refuses images, and
+    every further page would cost a timeout. Pages not reached are counted
+    as ``not_run`` and stay unclassified.
     """
     records = [
         rec
@@ -296,51 +327,97 @@ def classify_pages(
     ]
     todo = [rec for rec in records if force or "visual" not in rec]
     text_paths = _page_text_paths(derivatives)
+    lock = threading.Lock()
+    streak = [0]
+    abort = threading.Event()
 
-    def one(rec: dict) -> PageVisual | None:
-        page = rec["page"]
-        page_text = ""
-        path = text_paths.get(page)
-        if path:
-            try:
-                page_text = storage.download_from_path(path).decode("utf-8", "replace")
-            except Exception as e:
-                logger.warning("Page %s text not loaded for classification: %s", page, e)
-                return None
-        by_rule = classify_by_rule(page_text)
-        if by_rule is not None:
-            return by_rule
-        try:
-            image = storage.download_from_path(rec["storage_path"])
-        except Exception as e:
-            logger.warning("Page %s image not loaded for classification: %s", page, e)
-            return None
-        return ask(image, rec.get("format"), page_text)
+    def one(rec: dict) -> PageVisual | None | object:
+        if abort.is_set():
+            return _NOT_RUN
+        outcome = _classify_one(rec, text_paths, storage, ask)
+        with lock:
+            streak[0] = 0 if outcome is not None else streak[0] + 1
+            if streak[0] >= max_consecutive_failures:
+                abort.set()
+        return outcome
 
+    results: dict[str, PageVisual] = {}
+    failed = not_run = 0
+    stopped = False
+    size = batch_size or max(len(todo), 1)
     workers = max(1, min(concurrency, len(todo)))
-    outcomes: list[PageVisual | None] = []
-    if todo:
+    for start in range(0, len(todo), size):
+        batch = todo[start : start + size]
+        if abort.is_set() or stopped:
+            not_run += len(batch)
+            continue
         # Each page runs in a copy of the caller's context: the model call
         # needs the task's billing context and its cached provider keys
         # (``cached_byok_resolver``), which a plain worker thread would not
         # see -- it would read the keys from the database, outside the app.
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(contextvars.copy_context().run, one, rec) for rec in todo]
+            futures = [pool.submit(contextvars.copy_context().run, one, rec) for rec in batch]
             outcomes = [f.result() for f in futures]
-    results = {
-        rec["storage_path"]: outcome for rec, outcome in zip(todo, outcomes) if outcome is not None
-    }
+        batch_results = {}
+        for rec, outcome in zip(batch, outcomes):
+            if outcome is _NOT_RUN:
+                not_run += 1
+            elif outcome is None:
+                failed += 1
+            else:
+                batch_results[rec["storage_path"]] = outcome
+        results.update(batch_results)
+        if on_batch is not None and on_batch(batch_results) is False:
+            stopped = True
+    if abort.is_set():
+        logger.warning(
+            "Page classification stopped after %d failed pages in a row (%d pages not run)",
+            max_consecutive_failures,
+            not_run,
+        )
     stats = {
         "pages": len(records),
         "classified": len(results),
         "by_rule": sum(1 for r in results.values() if r.by == "rule"),
         "by_model": sum(1 for r in results.values() if r.by == "model"),
-        "failed": len(todo) - len(results),
+        "failed": failed,
         "visual": sum(1 for r in results.values() if r.visual),
         "text": sum(1 for r in results.values() if not r.visual),
         "skipped": len(records) - len(todo),
+        "not_run": not_run,
+        "aborted": abort.is_set(),
+        "stopped": stopped,
     }
     return results, stats
+
+
+_NOT_RUN = object()
+
+
+def _classify_one(
+    rec: dict,
+    text_paths: Mapping[int, str],
+    storage: Any,
+    ask: Callable[[bytes, str | None, str], PageVisual | None],
+) -> PageVisual | None:
+    page = rec["page"]
+    page_text = ""
+    path = text_paths.get(page)
+    if path:
+        try:
+            page_text = storage.download_from_path(path).decode("utf-8", "replace")
+        except Exception as e:
+            logger.warning("Page %s text not loaded for classification: %s", page, e)
+            return None
+    by_rule = classify_by_rule(page_text)
+    if by_rule is not None:
+        return by_rule
+    try:
+        image = storage.download_from_path(rec["storage_path"])
+    except Exception as e:
+        logger.warning("Page %s image not loaded for classification: %s", page, e)
+        return None
+    return ask(image, rec.get("format"), page_text)
 
 
 def merge_page_visuals(

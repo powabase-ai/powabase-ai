@@ -27,7 +27,7 @@ from ..services.pg_bm25_index import (
     pg_search_installed,
 )
 from ..services.knowledge_search import CONTEXT_MODES
-from ..services.page_visuals import page_visuals_config_error
+from ..services.page_visuals import classifier_options, page_visuals_config_error
 from ..services.settings_registry import get_setting
 from ..services.sparse_retrieval import (
     SparseIndexStore,
@@ -1858,14 +1858,29 @@ def get_page_visuals(kb_id: str):
     ``visual``: pages shown as their image in ``context_mode: "auto"``;
     ``text``: pages shown as text; ``unclassified``: not classified yet (or
     classification failed), shown as their image; ``running``: sources being
-    classified now.
+    classified now; ``failed_pages`` / ``failed_sources`` / ``last_error``:
+    what the last runs could not classify. ``classifier`` is the model and
+    reasoning effort this KB's pages are classified with.
     """
     err = _require_uuid(kb_id, "knowledge base id")
     if err:
         return err
-    if not _kb_exists(kb_id):
+    row = db.session.execute(
+        text(f'SELECT retrieval_config FROM "{AI_SCHEMA}".knowledge_bases WHERE id = :id'),
+        {"id": kb_id},
+    ).fetchone()
+    if row is None:
         return jsonify({"error": "Knowledge base not found"}), 404
-    return jsonify({"knowledge_base_id": kb_id, **kb_page_visuals_status(kb_id)})
+    config = row[0] if isinstance(row[0], dict) else {}
+    model, effort = classifier_options(config)
+    return jsonify(
+        {
+            "knowledge_base_id": kb_id,
+            "context_mode": config.get("context_mode", "text"),
+            "classifier": {"model": model, "reasoning_effort": effort},
+            **kb_page_visuals_status(kb_id),
+        }
+    )
 
 
 @knowledge_bases_bp.route("/<kb_id>/page-visuals", methods=["POST"])
