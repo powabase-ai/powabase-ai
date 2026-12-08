@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/powabase-ai/powabase-ai/compare/v0.19.0...v0.20.0) (2026-12-08)
+
+
+### Features
+
+* cite knowledge-base documents by pdf page ([#144](https://github.com/powabase-ai/powabase-ai/issues/144)) ([4f76bc5](https://github.com/powabase-ai/powabase-ai/commit/4f76bc5c2c350abea6bc654023589f55e327445b))
+
 ## [0.19.0](https://github.com/powabase-ai/powabase-ai/compare/v0.18.0...v0.19.0) (2026-12-07)
 
 
