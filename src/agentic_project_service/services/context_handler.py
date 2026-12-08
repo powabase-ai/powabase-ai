@@ -1408,7 +1408,8 @@ def execute_retrieval(
             # empty-pages branch below would attach every image of a source
             # that real hits already cover precisely.
             if source_id and source_id in source_image_map and not _is_structural_meta(meta):
-                source_images = source_image_map[source_id]
+                # A failed flagged page is listed without content (auto mode).
+                source_images = [img for img in source_image_map[source_id] if img.get("content")]
                 if pages:
                     matched = [img for img in source_images if img.get("page") in pages]
                 else:

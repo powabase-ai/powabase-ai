@@ -23,10 +23,12 @@ alone cannot tell old records from new ones.
 No transaction is held while pages are classified: a run can take long.
 
 The task runs on the default queue, like indexing and enrichment (the
-service has no separate queues). One task per source keeps a large backfill
-interleaved with indexing work rather than ahead of it, and a provider that
-keeps failing stops a source's run after a few pages
-(``MAX_CONSECUTIVE_FAILURES``).
+service has no separate queues). A source indexed into an auto knowledge
+base queues one task behind its own indexing. A backfill (``POST
+.../page-visuals``) or a switch to auto queues one task for every source of
+the knowledge base at once, ahead of uploads that come after it; each task
+holds a worker for one source's pages, and a provider that keeps failing
+stops a source's run after a few pages (``MAX_CONSECUTIVE_FAILURES``).
 
 A source shared by several auto knowledge bases is classified once, with the
 classifier of the knowledge base that queued it first. A source that was
@@ -61,8 +63,11 @@ from ..services.storage import get_storage
 logger = logging.getLogger(__name__)
 
 AUTO_CONTEXT_MODE = "auto"
-# Pages classified between two stores (and two heartbeats).
+# Pages classified between two stores.
 BATCH_PAGES = 25
+# The claim's heartbeat while a batch runs, well inside CLAIM_STALE_AFTER: a
+# batch of slow pages (concurrency 1, a slow provider) can outlast the window.
+HEARTBEAT_SECONDS = 60.0
 # A running claim whose heartbeat is older than this belongs to a worker that
 # died. Well above one batch: MAX_CONSECUTIVE_FAILURES bounds a batch against
 # a hanging provider.
@@ -92,8 +97,9 @@ def claim_source(source_id: str, run_id: str) -> dict | None:
                 AND COALESCE(auto_metadata #>> '{{page_visuals,heartbeat_at}}',
                              auto_metadata #>> '{{page_visuals,started_at}}')::timestamptz
                     > :stale
-                AND (auto_metadata #> '{{page_visuals,extracted_at}}')
-                    IS NOT DISTINCT FROM (auto_metadata -> 'extracted_at')
+                -- A source without extracted_at: the claim holds JSON null.
+                AND COALESCE(auto_metadata #> '{{page_visuals,extracted_at}}', 'null'::jsonb)
+                    = COALESCE(auto_metadata -> 'extracted_at', 'null'::jsonb)
               )
             RETURNING derivatives
         """),
@@ -155,6 +161,24 @@ def store_batch(source_id: str, run_id: str, results: dict) -> bool:
     return True
 
 
+def beat_claim(source_id: str, run_id: str) -> bool:
+    """Refresh the claim's heartbeat while a batch runs; False when the run
+    no longer holds it (the batch's store will then drop its results)."""
+    if _locked_if_ours(source_id, run_id) is None:
+        return False
+    db.session.execute(
+        text(f"""
+            UPDATE "{AI_SCHEMA}".sources
+            SET auto_metadata = jsonb_set(auto_metadata, '{{page_visuals,heartbeat_at}}',
+                                          CAST(:now AS jsonb))
+            WHERE id = :id
+        """),
+        {"id": source_id, "now": json.dumps(_now().isoformat())},
+    )
+    db.session.commit()
+    return True
+
+
 def finish_claim(source_id: str, run_id: str, state: dict) -> None:
     """Record how the run ended (if it still holds the claim)."""
     held = _locked_if_ours(source_id, run_id)
@@ -201,6 +225,8 @@ def run_classification(
     try:
         model, effort = classifier_options(_kb_retrieval_config(knowledge_base_id))
         ask = partial(classify_with_model, model=model, reasoning_effort=effort)
+        # Read before the commit below: a settings read opens a transaction.
+        concurrency = get_setting("PAGE_VISUAL_CONCURRENCY")
         with cached_byok_resolver():
             # Nothing stays open while pages are classified (minutes or more):
             # the reads above began a transaction; end it and hand the
@@ -211,10 +237,12 @@ def run_classification(
                 derivatives,
                 get_storage(),
                 ask,
-                concurrency=get_setting("PAGE_VISUAL_CONCURRENCY"),
+                concurrency=concurrency,
                 force=force,
                 batch_size=BATCH_PAGES,
                 on_batch=lambda batch: store_batch(source_id, run_id, batch),
+                on_tick=lambda: beat_claim(source_id, run_id),
+                tick_seconds=HEARTBEAT_SECONDS,
             )
     except Exception as e:
         db.session.rollback()
@@ -229,7 +257,7 @@ def run_classification(
         return {"status": "stale", "source_id": source_id, **stats}
     state = {"status": "done", "model": model, **stats}
     if stats["aborted"]:
-        state["error"] = f"the classifier failed {stats['failed']} pages in a row"
+        state["error"] = f"the classifier failed {stats['failed_in_a_row']} pages in a row"
     finish_claim(source_id, run_id, state)
     logger.info("Page classification of source %s (%s): %s", source_id, model, json.dumps(stats))
     return {"status": "success", "source_id": source_id, "model": model, **stats}

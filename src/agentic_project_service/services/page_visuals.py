@@ -40,7 +40,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
@@ -303,6 +303,8 @@ def classify_pages(
     batch_size: int | None = None,
     on_batch: Callable[[dict[str, PageVisual]], bool] | None = None,
     max_consecutive_failures: int = MAX_CONSECUTIVE_FAILURES,
+    on_tick: Callable[[], object] | None = None,
+    tick_seconds: float = 60.0,
 ) -> tuple[dict[str, PageVisual], dict[str, Any]]:
     """Classify a source's page images.
 
@@ -318,7 +320,12 @@ def classify_pages(
     ``max_consecutive_failures`` failed pages in a row the run stops too
     (``aborted``): the provider is down or the model refuses images, and
     every further page would cost a timeout. Pages not reached are counted
-    as ``not_run`` and stay unclassified.
+    as ``not_run`` and stay unclassified; ``failed_in_a_row`` is the longest
+    run of consecutive failures.
+
+    ``on_tick()`` is called on the caller's thread at least every
+    ``tick_seconds`` while a batch is classified (the caller's heartbeat:
+    a slow batch must not let its claim go stale).
     """
     records = [
         rec
@@ -329,6 +336,7 @@ def classify_pages(
     text_paths = _page_text_paths(derivatives)
     lock = threading.Lock()
     streak = [0]
+    longest = [0]
     abort = threading.Event()
 
     def one(rec: dict) -> PageVisual | None | object:
@@ -337,6 +345,7 @@ def classify_pages(
         outcome = _classify_one(rec, text_paths, storage, ask)
         with lock:
             streak[0] = 0 if outcome is not None else streak[0] + 1
+            longest[0] = max(longest[0], streak[0])
             if streak[0] >= max_consecutive_failures:
                 abort.set()
         return outcome
@@ -357,6 +366,11 @@ def classify_pages(
         # see -- it would read the keys from the database, outside the app.
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(contextvars.copy_context().run, one, rec) for rec in batch]
+            pending = set(futures)
+            while pending:
+                _done, pending = wait(pending, timeout=tick_seconds)
+                if pending and on_tick is not None:
+                    on_tick()
             outcomes = [f.result() for f in futures]
         batch_results = {}
         for rec, outcome in zip(batch, outcomes):
@@ -385,6 +399,7 @@ def classify_pages(
         "text": sum(1 for r in results.values() if not r.visual),
         "skipped": len(records) - len(todo),
         "not_run": not_run,
+        "failed_in_a_row": longest[0],
         "aborted": abort.is_set(),
         "stopped": stopped,
     }
