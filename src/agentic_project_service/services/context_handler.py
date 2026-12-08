@@ -448,33 +448,46 @@ class PageTextLoader:
         self._texts: dict[tuple[str, int], str | None] = {}
         self._downloads = 0
         self._cap_logged = False
+        self._over_limit_logged: set[str] = set()
 
     def prefetch(self, items: list[RetrievedItem]) -> dict[str, dict[int, str]]:
-        """Load the pages of the items, in parallel (for text-mode hits)."""
-        needed: dict[str, set[int]] = {}
+        """Load the pages of the items, in parallel (for text-mode hits).
+
+        Items come in rank order; under the per-search cap the pages of better
+        ranked hits are loaded first.
+        """
+        wanted: list[tuple[str, int]] = []
         for item in items:
             if not item.source_id or _is_structural_item(item):
                 continue
             pages = _pages_for_item(item)
             if pages and self._within_hit_limit(item.source_id, pages):
-                needed.setdefault(item.source_id, set()).update(pages)
-        self._fetch(needed)
-        return {
-            sid: {p: self._texts[(sid, p)] for p in pages if self._texts.get((sid, p))}
-            for sid, pages in needed.items()
-            if any(self._texts.get((sid, p)) for p in pages)
-        }
+                wanted.extend((item.source_id, p) for p in sorted(pages))
+        self._fetch(wanted)
+        result: dict[str, dict[int, str]] = {}
+        for sid, page in wanted:
+            page_text = self._texts.get((sid, page))
+            if page_text is not None:
+                result.setdefault(sid, {})[page] = page_text
+        return result
 
     def load(self, source_id: str | None, pages: list[int]) -> dict[int, str]:
         """Load these pages of one source now (a hit about to be shown as text)."""
         if not source_id or not pages or not self._within_hit_limit(source_id, pages):
             return {}
-        self._fetch({source_id: set(pages)})
-        return {p: self._texts[(source_id, p)] for p in pages if self._texts.get((source_id, p))}
+        self._fetch([(source_id, p) for p in pages])
+        return {
+            p: self._texts[(source_id, p)]
+            for p in pages
+            if self._texts.get((source_id, p)) is not None
+        }
 
     def _within_hit_limit(self, source_id: str, pages) -> bool:
         if len(pages) <= PAGE_TEXT_MAX_PAGES_PER_HIT:
             return True
+        if source_id in self._over_limit_logged:
+            return False
+        self._over_limit_logged.add(source_id)
         logger.info(
             "Page texts not loaded for source %s: a hit spans %d pages (limit %d); "
             "it is cited by item",
@@ -502,17 +515,18 @@ class PageTextLoader:
                 if isinstance(rec, dict) and rec.get("storage_path") and rec.get("page"):
                     paths[rec["page"]] = rec["storage_path"]
 
-    def _fetch(self, needed: dict[str, set[int]]) -> None:
-        needed = {sid: pages for sid, pages in needed.items() if pages}
+    def _fetch(self, needed: list[tuple[str, int]]) -> None:
+        """Download the (source_id, page) pairs not loaded yet, in the given order."""
         if not needed:
             return
-        self._load_paths(list(needed))
+        self._load_paths(list(dict.fromkeys(sid for sid, _page in needed)))
         wanted: list[tuple[str, int, str]] = []
-        for sid, pages in needed.items():
-            for page in sorted(pages):
-                path = self._paths.get(sid, {}).get(page)
-                if path and (sid, page) not in self._texts:
-                    wanted.append((sid, page, path))
+        queued: set[tuple[str, int]] = set()
+        for sid, page in needed:
+            path = self._paths.get(sid, {}).get(page)
+            if path and (sid, page) not in self._texts and (sid, page) not in queued:
+                queued.add((sid, page))
+                wanted.append((sid, page, path))
         room = PAGE_TEXT_MAX_PAGES_PER_SEARCH - self._downloads
         if len(wanted) > room:
             if not self._cap_logged:

@@ -2946,23 +2946,28 @@ def format_items_as_context(
                 }
             return {"type": "image_url", "image_url": {"url": img_content}}
 
-        def _show_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
-            """Pages of a hit shown as images whose own image is missing.
+        def _note_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
+            """Log and list pages of an image-mode hit that have no image.
 
-            The image failed to load or was never rendered. Each such page is
-            reported in the diagnostics and shown by its text, as a page unit,
-            when its text exists and fits; otherwise it gets no key.
+            The image failed to load or was never rendered. Such a page is
+            shown by its text, as a page unit, when its text exists and fits;
+            otherwise it gets no key.
             """
-            without = [p for p in pages if (item.source_id, p) not in page_shown]
-            if not without:
+            if not pages:
                 return
             logger.warning(
                 "[format_items_as_context] No page image for source %s page(s) %s",
                 item.source_id,
-                without,
+                pages,
             )
-            pages_without_image.extend({"index": idx, "page": p} for p in without)
-            pieces = _page_pieces(item, without)
+            pages_without_image.extend({"index": idx, "page": p} for p in pages)
+
+        def _show_pages_without_image(idx: int, item: RetrievedItem, pages: list[int]) -> None:
+            """After a hit's images, its pages without an image, by their text."""
+            unseen = [p for p in pages if (item.source_id, p) not in page_shown]
+            if not unseen:
+                return
+            pieces = _page_pieces(item, unseen)
             if pieces is not None:
                 _include_pieces(idx, item, pieces)
 
@@ -2991,6 +2996,9 @@ def format_items_as_context(
                 # Only images that can be attached get a key and are budgeted.
                 new_images = [img for img in unseen_images if img.get("content")]
                 name = _page_source_name(item)
+                with_image = {img.get("page") for img in source_images if img.get("content")}
+                without_image = [p for p in pages if p not in with_image]
+                _note_pages_without_image(idx, item, without_image)
 
                 if new_images:
                     item_tokens = sum(
@@ -2999,9 +3007,11 @@ def format_items_as_context(
                         for img in new_images
                     )
                     if not _fits(item_tokens):
-                        page_pieces = _page_pieces(
-                            item, [img.get("page") for img in new_images], _IMAGE_LEFT_OUT_NOTE
+                        fallback_pages = sorted(
+                            {img.get("page") for img in new_images}
+                            | {p for p in without_image if (item.source_id, p) not in page_shown}
                         )
+                        page_pieces = _page_pieces(item, fallback_pages, _IMAGE_LEFT_OUT_NOTE)
                         if page_pieces is None and not has_text:
                             return True  # no text to fall back to: omitted
                         return _include_pieces(
@@ -3031,7 +3041,7 @@ def format_items_as_context(
                             )
                     estimated_tokens += item_tokens
                     included_indices.add(idx)
-                    _show_pages_without_image(idx, item, pages)
+                    _show_pages_without_image(idx, item, without_image)
                     return True
 
                 if matched_images and not unseen_images:
@@ -3043,7 +3053,10 @@ def format_items_as_context(
                         )
                         for p in shown
                     ]
-                    return _include_pieces(idx, item, pieces)
+                    if not _include_pieces(idx, item, pieces):
+                        return False
+                    _show_pages_without_image(idx, item, without_image)
+                    return True
 
             # No page image to attach, text mode, or a document outline: the
             # hit's page texts, else its item-level block.
