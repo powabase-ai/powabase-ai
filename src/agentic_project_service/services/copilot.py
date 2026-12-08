@@ -507,8 +507,12 @@ COPILOT_TOOLS = [
                                     },
                                     "context_mode": {
                                         "type": "string",
-                                        "enum": ["text", "image"],
-                                        "description": "Return text chunks or page images (default 'text')",
+                                        "enum": ["text", "image", "auto"],
+                                        "description": (
+                                            "Return text chunks, page images, or 'auto': a page "
+                                            "image only where the page holds what its text "
+                                            "misses (default 'text')"
+                                        ),
                                     },
                                     "vector_weight": {
                                         "type": "number",

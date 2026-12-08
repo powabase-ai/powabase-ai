@@ -26,6 +26,8 @@ from ..services.pg_bm25_index import (
     pg_bm25_status,
     pg_search_installed,
 )
+from ..services.knowledge_search import CONTEXT_MODES
+from ..services.page_visuals import page_visuals_config_error
 from ..services.settings_registry import get_setting
 from ..services.sparse_retrieval import (
     SparseIndexStore,
@@ -48,6 +50,7 @@ from ..tasks.indexing import (
     reenrich_graph_references,
     skip_reason_text,
 )
+from ..tasks.page_visuals import dispatch_kb_page_visuals, kb_page_visuals_status
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +80,9 @@ def _config_shape_error(data: Any) -> str | None:
     block are left alone — the read path warns about those, and rejecting
     them here would break a newer Studio against an older service mid-deploy.
     ``citation_granularity``, when set, must be ``"item"`` or ``"page"``
-    (null means absent: the default, ``"item"``).
+    (null means absent: the default, ``"item"``). ``context_mode``, when set,
+    must be ``"text"``, ``"image"`` or ``"auto"`` (null means absent: the
+    default, ``"text"``); any other value would be read as text.
     Unknown keys elsewhere in ``retrieval_config`` are not checked by anyone.
     """
     if not isinstance(data, dict):
@@ -96,6 +101,18 @@ def _config_shape_error(data: Any) -> str | None:
     granularity = retrieval_config.get("citation_granularity")
     if granularity is not None and granularity not in ("item", "page"):
         return 'retrieval_config.citation_granularity must be "item" or "page"'
+
+    # How hits reach the model: text, page images, or "auto" (a page as its
+    # image only when classification flagged it, see services/page_visuals).
+    context_mode = retrieval_config.get("context_mode")
+    if context_mode is not None and (
+        not isinstance(context_mode, str) or context_mode not in CONTEXT_MODES
+    ):
+        return 'retrieval_config.context_mode must be "text", "image" or "auto"'
+
+    page_visuals_error = page_visuals_config_error(retrieval_config)
+    if page_visuals_error:
+        return page_visuals_error
 
     if "graph_expansion" not in retrieval_config:
         return None
@@ -1074,6 +1091,9 @@ def update_knowledge_base(kb_id: str):
             else:
                 _dispatch_drop_pg_bm25_index(kb_id)
 
+    if "retrieval_config" in data:
+        _dispatch_page_visuals_on_switch(kb_id, old_retrieval_config, data["retrieval_config"])
+
     response = get_knowledge_base(kb_id)
     if bm25_note is None:
         return response
@@ -1811,6 +1831,79 @@ def _unmark_reenriching(kb_id: str, indexed_source_id: str | None, task_id: str)
         params["id"] = indexed_source_id
     db.session.execute(text(sql), params)
     db.session.commit()
+
+
+def _dispatch_page_visuals_on_switch(kb_id: str, old_config: Any, new_config: Any) -> None:
+    """A KB switched to ``context_mode: "auto"``: classify the pages of the
+    sources it already holds (new ones are classified as they are indexed).
+    Never fails the PATCH: a KB whose pages are not classified shows them as
+    images, as before, and ``POST .../page-visuals`` queues them again."""
+    old_mode = old_config.get("context_mode") if isinstance(old_config, dict) else None
+    new_mode = new_config.get("context_mode") if isinstance(new_config, dict) else None
+    if new_mode != "auto" or old_mode == "auto":
+        return
+    try:
+        queued = dispatch_kb_page_visuals(kb_id)
+        logger.info("KB %s switched to auto context mode: %d source(s) queued", kb_id, queued)
+    except Exception:
+        db.session.rollback()
+        logger.warning("Failed to queue page classification for KB %s", kb_id, exc_info=True)
+
+
+@knowledge_bases_bp.route("/<kb_id>/page-visuals", methods=["GET"])
+@require_service_role
+def get_page_visuals(kb_id: str):
+    """How the pages of a KB's indexed sources are classified for auto mode.
+
+    ``visual``: pages shown as their image in ``context_mode: "auto"``;
+    ``text``: pages shown as text; ``unclassified``: not classified yet (or
+    classification failed), shown as their image; ``running``: sources being
+    classified now.
+    """
+    err = _require_uuid(kb_id, "knowledge base id")
+    if err:
+        return err
+    if not _kb_exists(kb_id):
+        return jsonify({"error": "Knowledge base not found"}), 404
+    return jsonify({"knowledge_base_id": kb_id, **kb_page_visuals_status(kb_id)})
+
+
+@knowledge_bases_bp.route("/<kb_id>/page-visuals", methods=["POST"])
+@require_service_role
+def run_page_visuals(kb_id: str):
+    """Classify the pages of a KB's indexed sources for ``context_mode: "auto"``.
+
+    Queues one task per source with an unclassified page image (every source
+    with page images when ``{"force": true}``, which classifies every page
+    again). The KB's ``retrieval_config.page_visuals`` (model,
+    reasoning_effort) applies, else the project settings. Any context mode:
+    a KB may be classified before it is switched to auto.
+    """
+    err = _require_uuid(kb_id, "knowledge base id")
+    if err:
+        return err
+    if not _kb_exists(kb_id):
+        return jsonify({"error": "Knowledge base not found"}), 404
+    data = request.get_json(silent=True) or {}
+    force = data.get("force", False)
+    if not isinstance(force, bool):
+        return jsonify({"error": "force must be a boolean"}), 400
+    try:
+        queued = dispatch_kb_page_visuals(kb_id, force=force)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Failed to queue page classification for KB %s", kb_id)
+        return jsonify({"error": "Failed to queue page classification"}), 500
+    return jsonify({"status": "queued", "knowledge_base_id": kb_id, "queued_sources": queued}), 202
+
+
+def _kb_exists(kb_id: str) -> bool:
+    return (
+        db.session.execute(
+            text(f'SELECT 1 FROM "{AI_SCHEMA}".knowledge_bases WHERE id = :id'), {"id": kb_id}
+        ).fetchone()
+        is not None
+    )
 
 
 @knowledge_bases_bp.route("/<kb_id>/graph-enrichment/run", methods=["POST"])

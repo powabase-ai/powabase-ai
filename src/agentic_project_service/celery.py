@@ -33,6 +33,7 @@ def _create_celery():
             "agentic_project_service.tasks.cleanup",
             "agentic_project_service.tasks.watchdog",
             "agentic_project_service.tasks.docs_refresh",
+            "agentic_project_service.tasks.page_visuals",
         ],
     )
 
