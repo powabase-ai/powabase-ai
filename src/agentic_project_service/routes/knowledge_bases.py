@@ -76,7 +76,8 @@ def _config_shape_error(data: Any) -> str | None:
     applying 100 makes the ceiling a suggestion. Unknown keys inside the
     block are left alone — the read path warns about those, and rejecting
     them here would break a newer Studio against an older service mid-deploy.
-    ``citation_granularity``, when present, must be ``"item"`` or ``"page"``.
+    ``citation_granularity``, when set, must be ``"item"`` or ``"page"``
+    (null means absent: the default, ``"item"``).
     Unknown keys elsewhere in ``retrieval_config`` are not checked by anyone.
     """
     if not isinstance(data, dict):
@@ -92,8 +93,8 @@ def _config_shape_error(data: Any) -> str | None:
 
     # Opt-in page citations (one citation unit per PDF page shown); "item",
     # the default when absent, cites each retrieved hit as one unit.
-    granularity = retrieval_config.get("citation_granularity", "item")
-    if granularity not in ("item", "page"):
+    granularity = retrieval_config.get("citation_granularity")
+    if granularity is not None and granularity not in ("item", "page"):
         return 'retrieval_config.citation_granularity must be "item" or "page"'
 
     if "graph_expansion" not in retrieval_config:

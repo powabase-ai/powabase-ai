@@ -419,6 +419,10 @@ def _resolve_page_images(
 
 
 _PAGE_TEXT_DOWNLOAD_WORKERS = 10
+# A hit spanning more pages than this (a whole chapter, say) is not shown
+# page by page in text: its pages' texts are not loaded, so it keeps its item
+# label. This bounds the downloads per search; page images are not affected.
+PAGE_TEXT_MAX_PAGES_PER_HIT = 20
 
 
 def _resolve_page_texts(
@@ -430,7 +434,8 @@ def _resolve_page_texts(
     Reads the sources' ``page_text`` derivatives (one stored text per PDF
     page, written at extraction) and downloads only the pages the items name
     (``_pages_for_item``). A page whose text is missing or fails to download
-    is left out, which makes a hit covering it fall back to its item label.
+    is left out, which makes a hit covering it fall back to its item label;
+    so are the pages of a hit spanning more than ``PAGE_TEXT_MAX_PAGES_PER_HIT``.
 
     Returns:
         Mapping of source_id -> {page: text}.
@@ -439,7 +444,7 @@ def _resolve_page_texts(
     for item in items:
         if item.source_id and not _is_structural_item(item):
             pages = _pages_for_item(item)
-            if pages:
+            if pages and len(pages) <= PAGE_TEXT_MAX_PAGES_PER_HIT:
                 needed.setdefault(item.source_id, set()).update(pages)
     if not needed:
         return {}

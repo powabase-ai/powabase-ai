@@ -2501,6 +2501,7 @@ def _page_source_name(item: RetrievedItem) -> str:
 def _page_label(key: int, name: str, page: object) -> str:
     return f"[{key}] {name}, PDF page {page}"
 
+
 # In image mode, a hit whose page images do not fit the context budget is
 # included as its extracted text instead, drawing on a second budget. That
 # budget is spent ON TOP OF the context budget, not inside it, and is capped at
@@ -2679,7 +2680,7 @@ def format_items_as_context(
     image_delivery: str = "base64",
     group_by_document: bool = True,
     citations_enabled: bool = False,
-    labels: list[int] | None = None,
+    labels: list[int | None] | None = None,
     overflow_text_max_tokens: int | None = None,
     page_citations: PageCitations | None = None,
 ) -> tuple[str | list[dict], dict]:
@@ -2761,6 +2762,9 @@ def format_items_as_context(
     # Track (source_id, page_number) pairs already included to skip
     # fully-overlapping items that would repeat the same page content.
     seen_pages: set[tuple[str | None, int]] = set()
+    # Pages shown as page units (a subset of seen_pages): only these can be
+    # pointed at as "(shown above)".
+    page_shown: set[tuple[str | None, int]] = set()
 
     def _is_page_item(item: RetrievedItem) -> bool:
         return item.knowledge_base_id in page_kbs
@@ -2778,7 +2782,7 @@ def format_items_as_context(
         if not pages or any(texts.get(p) is None for p in pages):
             return None
         name = _page_source_name(item)
-        new = [p for p in pages if (item.source_id, p) not in seen_pages]
+        new = [p for p in pages if (item.source_id, p) not in page_shown]
         if not new:
             return [
                 _CitedText(lambda k, p=p: f"{_page_label(k, name, p)} (shown above)", page=p)
@@ -2794,10 +2798,25 @@ def format_items_as_context(
             for p in new
         ]
 
-    def _item_piece(
-        item: RetrievedItem, render: Callable[[int], str], marks_seen=()
-    ) -> list[_CitedText]:
+    def _item_piece(render: Callable[[int], str], marks_seen=()) -> list[_CitedText]:
         return [_CitedText(render, marks_seen=tuple(marks_seen))]
+
+    def _item_text_piece(item: RetrievedItem, note: str | None = None) -> list[_CitedText]:
+        """Item-level block of a page-mode hit, as the grouped output shows a hit."""
+        chunk_ann = _format_chunk_annotation(item)
+        ann = f" [{chunk_ann}]" if chunk_ann else ""
+        item_pages = (item.meta or {}).get("pages", [])
+        if (
+            note is None
+            and item_pages
+            and all((item.source_id, p) in seen_pages for p in item_pages)
+        ):
+            return _item_piece(lambda k: f"  [{k}]{ann} (content already shown above)")
+        suffix = f" {note}" if note else ""
+        return _item_piece(
+            lambda k: f"  [{k}]{ann}{suffix}\n  {item.text}",
+            marks_seen=sorted(_pages_for_item(item)),
+        )
 
     def _estimate(pieces: list[_CitedText]) -> int:
         return sum(len(p.render(_KEY_PLACEHOLDER)) // 4 for p in pieces)
@@ -2806,6 +2825,7 @@ def format_items_as_context(
         key = page_citations.register_page(item, page, page_text)
         page_keys.append({"index": idx, "page": page, "key": key})
         seen_pages.add((item.source_id, page))
+        page_shown.add((item.source_id, page))
         return key
 
     def _commit(idx: int, item: RetrievedItem, pieces: list[_CitedText]) -> list[str]:
@@ -2861,32 +2881,38 @@ def format_items_as_context(
             overflow_indices.add(idx)
             return True
 
-        def _include_pieces_as_overflow(
-            idx: int, item: RetrievedItem, pieces: list[_CitedText]
+        def _include_pieces(
+            idx: int,
+            item: RetrievedItem,
+            *options: list[_CitedText] | None,
+            overflow_only: bool = False,
         ) -> bool:
-            nonlocal overflow_tokens
-            tokens = _estimate(pieces)
-            if overflow_limit is not None and (
-                overflow_limit <= 0 or overflow_tokens + tokens > overflow_limit
-            ):
-                return False
-            for text_block in _commit(idx, item, pieces):
-                content_blocks.append({"type": "text", "text": text_block})
-            overflow_tokens += tokens
-            included_indices.add(idx)
-            overflow_indices.add(idx)
-            return True
+            """Show the first of ``options`` that fits; False if none does.
 
-        def _include_pieces(idx: int, item: RetrievedItem, pieces: list[_CitedText]) -> bool:
-            nonlocal estimated_tokens
-            tokens = _estimate(pieces)
-            if not _fits(tokens):
-                return _include_pieces_as_overflow(idx, item, pieces)
-            for text_block in _commit(idx, item, pieces):
-                content_blocks.append({"type": "text", "text": text_block})
-            estimated_tokens += tokens
-            included_indices.add(idx)
-            return True
+            Each option is tried against the context budget (unless
+            ``overflow_only``), then against the text budget. A hit's page
+            texts come first; its item-level block is the fallback, which is
+            shorter whenever the pages hold more than the hit.
+            """
+            nonlocal estimated_tokens, overflow_tokens
+            for pieces in options:
+                if pieces is None:
+                    continue
+                tokens = _estimate(pieces)
+                if not overflow_only and _fits(tokens):
+                    estimated_tokens += tokens
+                elif overflow_limit is None or (
+                    overflow_limit > 0 and overflow_tokens + tokens <= overflow_limit
+                ):
+                    overflow_tokens += tokens
+                    overflow_indices.add(idx)
+                else:
+                    continue
+                for text_block in _commit(idx, item, pieces):
+                    content_blocks.append({"type": "text", "text": text_block})
+                included_indices.add(idx)
+                return True
+            return False
 
         def _image_block(img: dict) -> dict:
             img_content = img.get("content")
@@ -2902,9 +2928,8 @@ def format_items_as_context(
         def _emit_page_item(idx: int, item: RetrievedItem, kb_mode: str) -> bool:
             """Show a page-mode hit; False when the budget ran out."""
             nonlocal estimated_tokens
-            chunk_ann = _format_chunk_annotation(item)
-            ann = f" [{chunk_ann}]" if chunk_ann else ""
             pages = sorted(_pages_for_item(item))
+            has_text = bool((item.text or "").strip())
 
             if (
                 kb_mode == "image"
@@ -2920,7 +2945,7 @@ def format_items_as_context(
                 unseen_images = [
                     img
                     for img in matched_images
-                    if (item.source_id, img.get("page")) not in seen_pages
+                    if (item.source_id, img.get("page")) not in page_shown
                 ]
                 # Only images that can be attached get a key and are budgeted.
                 new_images = [img for img in unseen_images if img.get("content")]
@@ -2933,17 +2958,18 @@ def format_items_as_context(
                         for img in new_images
                     )
                     if not _fits(item_tokens):
-                        pieces = _page_pieces(
+                        page_pieces = _page_pieces(
                             item, [img.get("page") for img in new_images], _IMAGE_LEFT_OUT_NOTE
                         )
-                        if pieces is None:
-                            if not (item.text or "").strip():
-                                return True  # no text to fall back to: omitted
-                            pieces = _item_piece(
-                                item,
-                                lambda k: f"  [{k}]{ann} {_IMAGE_LEFT_OUT_NOTE}\n  {item.text}",
-                            )
-                        return _include_pieces_as_overflow(idx, item, pieces)
+                        if page_pieces is None and not has_text:
+                            return True  # no text to fall back to: omitted
+                        return _include_pieces(
+                            idx,
+                            item,
+                            page_pieces,
+                            _item_text_piece(item, _IMAGE_LEFT_OUT_NOTE) if has_text else None,
+                            overflow_only=True,
+                        )
 
                     texts = page_citations.page_texts.get(item.source_id) or {}
                     for img in new_images:
@@ -2976,25 +3002,10 @@ def format_items_as_context(
                     ]
                     return _include_pieces(idx, item, pieces)
 
-                # No page image to attach: the hit's text instead.
-                pieces = _page_pieces(item, pages) or _item_piece(
-                    item, lambda k: f"  [{k}]{ann}\n  {item.text}", marks_seen=pages
-                )
-                return _include_pieces(idx, item, pieces)
-
-            # Text mode (or a document outline).
-            pieces = None if _is_structural_item(item) else _page_pieces(item, pages)
-            if pieces is None:
-                item_pages = (item.meta or {}).get("pages", [])
-                if item_pages and all((item.source_id, p) in seen_pages for p in item_pages):
-                    pieces = _item_piece(
-                        item, lambda k: f"  [{k}]{ann} (content already shown above)"
-                    )
-                else:
-                    pieces = _item_piece(
-                        item, lambda k: f"  [{k}]{ann}\n  {item.text}", marks_seen=item_pages
-                    )
-            return _include_pieces(idx, item, pieces)
+            # No page image to attach, text mode, or a document outline: the
+            # hit's page texts, else its item-level block.
+            page_pieces = None if _is_structural_item(item) else _page_pieces(item, pages)
+            return _include_pieces(idx, item, page_pieces, _item_text_piece(item))
 
         if group_by_document:
             doc_groups = _group_items_by_document(items)
@@ -3343,15 +3354,6 @@ def format_items_as_context(
     # Text-only output path
     context_parts: list[str] = []
 
-    def _text_item_piece(item: RetrievedItem) -> list[_CitedText]:
-        """Item-level block of a page-mode hit, as the grouped text path shows hits."""
-        chunk_ann = _format_chunk_annotation(item)
-        ann = f" [{chunk_ann}]" if chunk_ann else ""
-        item_pages = (item.meta or {}).get("pages", [])
-        if item_pages and all((item.source_id, p) in seen_pages for p in item_pages):
-            return _item_piece(item, lambda k: f"  [{k}]{ann} (content already shown above)")
-        return _item_piece(item, lambda k: f"  [{k}]{ann}\n  {item.text}", marks_seen=item_pages)
-
     if group_by_document:
         doc_groups = _group_items_by_document(items)
         budget_exhausted = False
@@ -3381,24 +3383,31 @@ def format_items_as_context(
 
             for orig_idx, item in group_items:
                 if _is_page_item(item):
-                    pieces = (
+                    page_pieces = (
                         None
                         if _is_structural_item(item)
                         else _page_pieces(item, sorted(_pages_for_item(item)))
                     )
-                    if pieces is None:
-                        pieces = _text_item_piece(item)
-                    item_tokens = _estimate(pieces)
-                    if token_limit and estimated_tokens + item_tokens > token_limit:
+                    # The page texts if they fit, else the shorter item block.
+                    shown = False
+                    for pieces in (page_pieces, _item_text_piece(item)):
+                        if pieces is None:
+                            continue
+                        item_tokens = _estimate(pieces)
+                        if token_limit and estimated_tokens + item_tokens > token_limit:
+                            continue
+                        context_parts.extend(_commit(orig_idx, item, pieces))
+                        estimated_tokens += item_tokens
+                        included_indices.add(orig_idx)
+                        shown = True
+                        break
+                    if not shown:
                         logger.warning(
                             f"[format_items_as_context] Dropping remaining items "
                             f"(hit {token_limit} token limit)"
                         )
                         budget_exhausted = True
                         break
-                    context_parts.extend(_commit(orig_idx, item, pieces))
-                    estimated_tokens += item_tokens
-                    included_indices.add(orig_idx)
                     continue
 
                 item_pages = (item.meta or {}).get("pages", [])
