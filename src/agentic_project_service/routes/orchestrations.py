@@ -1001,8 +1001,9 @@ def run_orchestration_stream(orch_id: str):
     the `KB_DEFAULT_MAX_CONTEXT_TOKENS` setting, `context_mode` `"text"` or
     `"image"` — delivers that knowledge base's hits as extracted text or as
     page images for this run, overriding its stored `retrieval_config`,
-    `citation_granularity` `"item"` or `"page"`, accepted as on agent runs; it
-    takes effect only on a run that collects citations) — and the request 400s
+    `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
+    always ignored here: an orchestration run has no citation registry, so its
+    hits are cited by item) — and the request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. An

@@ -105,16 +105,18 @@ class CitationRegistry:
         if self._on_register is None:
             return
         for key, unit in registered:
-            self._on_register(
-                {
-                    "type": "citation_registered",
-                    "key": key,
-                    "kind": unit.kind,
-                    "tool_name": unit.tool_name,
-                    "title": unit.title,
-                    "url": unit.url,
-                }
-            )
+            event = {
+                "type": "citation_registered",
+                "key": key,
+                "kind": unit.kind,
+                "tool_name": unit.tool_name,
+                "title": unit.title,
+                "url": unit.url,
+            }
+            if (unit.meta or {}).get("citation_granularity") == "page":
+                # Every page of a document has the same title.
+                event["page"] = unit.meta.get("page")
+            self._on_register(event)
 
     def __len__(self) -> int:
         with self._lock:

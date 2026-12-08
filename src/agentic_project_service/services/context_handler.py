@@ -11,6 +11,8 @@ import json
 import logging
 import uuid
 import contextvars
+import dataclasses
+import functools
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
@@ -421,77 +423,207 @@ def _resolve_page_images(
 _PAGE_TEXT_DOWNLOAD_WORKERS = 10
 # A hit spanning more pages than this (a whole chapter, say) is not shown
 # page by page in text: its pages' texts are not loaded, so it keeps its item
-# label. This bounds the downloads per search; page images are not affected.
+# label. Page images are not affected.
 PAGE_TEXT_MAX_PAGES_PER_HIT = 20
+# At most this many page texts are downloaded for one search; a hit whose
+# pages are not all loaded keeps its item label.
+PAGE_TEXT_MAX_PAGES_PER_SEARCH = 60
+
+
+class PageTextLoader:
+    """Each page's own text, from the sources' ``page_text`` derivatives.
+
+    One loader serves one search. It reads a source's derivative records
+    once, downloads only the pages asked for, caches them, and stops
+    downloading after ``PAGE_TEXT_MAX_PAGES_PER_SEARCH`` pages. A page whose
+    text is missing, fails to download or is over that cap is left out, and
+    so are all pages of a request spanning more than
+    ``PAGE_TEXT_MAX_PAGES_PER_HIT`` pages; a hit missing any page's text
+    falls back to its item label.
+    """
+
+    def __init__(self, db_session: Session) -> None:
+        self._db = db_session
+        self._paths: dict[str, dict[int, str]] = {}
+        self._texts: dict[tuple[str, int], str | None] = {}
+        self._downloads = 0
+        self._cap_logged = False
+
+    def prefetch(self, items: list[RetrievedItem]) -> dict[str, dict[int, str]]:
+        """Load the pages of the items, in parallel (for text-mode hits)."""
+        needed: dict[str, set[int]] = {}
+        for item in items:
+            if not item.source_id or _is_structural_item(item):
+                continue
+            pages = _pages_for_item(item)
+            if pages and self._within_hit_limit(item.source_id, pages):
+                needed.setdefault(item.source_id, set()).update(pages)
+        self._fetch(needed)
+        return {
+            sid: {p: self._texts[(sid, p)] for p in pages if self._texts.get((sid, p))}
+            for sid, pages in needed.items()
+            if any(self._texts.get((sid, p)) for p in pages)
+        }
+
+    def load(self, source_id: str | None, pages: list[int]) -> dict[int, str]:
+        """Load these pages of one source now (a hit about to be shown as text)."""
+        if not source_id or not pages or not self._within_hit_limit(source_id, pages):
+            return {}
+        self._fetch({source_id: set(pages)})
+        return {p: self._texts[(source_id, p)] for p in pages if self._texts.get((source_id, p))}
+
+    def _within_hit_limit(self, source_id: str, pages) -> bool:
+        if len(pages) <= PAGE_TEXT_MAX_PAGES_PER_HIT:
+            return True
+        logger.info(
+            "Page texts not loaded for source %s: a hit spans %d pages (limit %d); "
+            "it is cited by item",
+            source_id,
+            len(pages),
+            PAGE_TEXT_MAX_PAGES_PER_HIT,
+        )
+        return False
+
+    def _load_paths(self, source_ids: list[str]) -> None:
+        unknown = [sid for sid in source_ids if sid not in self._paths]
+        if not unknown:
+            return
+        placeholders = ", ".join(f":sid_{i}" for i in range(len(unknown)))
+        params = {f"sid_{i}": sid for i, sid in enumerate(unknown)}
+        rows = self._db.execute(
+            text(f'SELECT id, derivatives FROM "{AI_SCHEMA}".sources WHERE id IN ({placeholders})'),
+            params,
+        ).fetchall()
+        for sid in unknown:
+            self._paths[sid] = {}
+        for row in rows:
+            paths = self._paths.setdefault(str(row[0]), {})
+            for rec in (row[1] or {}).get("page_text") or []:
+                if isinstance(rec, dict) and rec.get("storage_path") and rec.get("page"):
+                    paths[rec["page"]] = rec["storage_path"]
+
+    def _fetch(self, needed: dict[str, set[int]]) -> None:
+        needed = {sid: pages for sid, pages in needed.items() if pages}
+        if not needed:
+            return
+        self._load_paths(list(needed))
+        wanted: list[tuple[str, int, str]] = []
+        for sid, pages in needed.items():
+            for page in sorted(pages):
+                path = self._paths.get(sid, {}).get(page)
+                if path and (sid, page) not in self._texts:
+                    wanted.append((sid, page, path))
+        room = PAGE_TEXT_MAX_PAGES_PER_SEARCH - self._downloads
+        if len(wanted) > room:
+            if not self._cap_logged:
+                logger.info(
+                    "Page text downloads for this search reached the limit of %d pages; "
+                    "hits missing a page text are cited by item",
+                    PAGE_TEXT_MAX_PAGES_PER_SEARCH,
+                )
+                self._cap_logged = True
+            wanted = wanted[: max(room, 0)]
+        if not wanted:
+            return
+        try:
+            storage = get_storage()
+        except Exception as e:
+            logger.warning("Failed to initialize storage for page texts: %s", e)
+            return
+
+        def _download(entry: tuple[str, int, str]) -> str | None:
+            sid, page, path = entry
+            try:
+                return storage.download_from_path(path).decode("utf-8")
+            except Exception as e:
+                logger.warning("Failed to load page text for source %s page %s: %s", sid, page, e)
+                return None
+
+        self._downloads += len(wanted)
+        workers = min(len(wanted), _PAGE_TEXT_DOWNLOAD_WORKERS)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            downloaded = list(pool.map(_download, wanted))
+        for (sid, page, _path), page_text in zip(wanted, downloaded):
+            self._texts[(sid, page)] = page_text
 
 
 def _resolve_page_texts(
     db_session: Session,
     items: list[RetrievedItem],
 ) -> dict[str, dict[int, str]]:
-    """Each page's own text, for the pages the items cover.
-
-    Reads the sources' ``page_text`` derivatives (one stored text per PDF
-    page, written at extraction) and downloads only the pages the items name
-    (``_pages_for_item``). A page whose text is missing or fails to download
-    is left out, which makes a hit covering it fall back to its item label;
-    so are the pages of a hit spanning more than ``PAGE_TEXT_MAX_PAGES_PER_HIT``.
+    """Each page's own text, for the pages the items cover (see ``PageTextLoader``).
 
     Returns:
         Mapping of source_id -> {page: text}.
     """
-    needed: dict[str, set[int]] = {}
-    for item in items:
-        if item.source_id and not _is_structural_item(item):
-            pages = _pages_for_item(item)
-            if pages and len(pages) <= PAGE_TEXT_MAX_PAGES_PER_HIT:
-                needed.setdefault(item.source_id, set()).update(pages)
-    if not needed:
-        return {}
+    return PageTextLoader(db_session).prefetch(items)
 
-    source_ids = list(needed)
-    placeholders = ", ".join(f":sid_{i}" for i in range(len(source_ids)))
-    params = {f"sid_{i}": sid for i, sid in enumerate(source_ids)}
-    rows = db_session.execute(
-        text(f'SELECT id, derivatives FROM "{AI_SCHEMA}".sources WHERE id IN ({placeholders})'),
-        params,
-    ).fetchall()
 
-    wanted: list[tuple[str, int, str]] = []
-    for row in rows:
-        sid = str(row[0])
-        records = (row[1] or {}).get("page_text") or []
-        for rec in records:
-            page = rec.get("page") if isinstance(rec, dict) else None
-            path = rec.get("storage_path") if isinstance(rec, dict) else None
-            if page in needed.get(sid, ()) and path:
-                wanted.append((sid, page, path))
-    if not wanted:
-        return {}
+_IMAGE_PROBE_LABELS = ("probe label one", "probe label two")
 
+
+@functools.cache
+def _installed_tool_results_keep_images_in_place() -> bool:
     try:
-        storage = get_storage()
-    except Exception as e:
-        logger.warning("Failed to initialize storage for page texts: %s", e)
-        return {}
+        from agentic.agent.agent import _build_tool_message
+    except ImportError:
+        return False
+    return tool_results_keep_images_in_place(_build_tool_message)
 
-    def _download(entry: tuple[str, int, str]) -> str | None:
-        sid, page, path = entry
-        try:
-            return storage.download_from_path(path).decode("utf-8")
-        except Exception as e:
-            logger.warning("Failed to load page text for source %s page %s: %s", sid, page, e)
-            return None
 
-    workers = min(len(wanted), _PAGE_TEXT_DOWNLOAD_WORKERS)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        downloaded = list(pool.map(_download, wanted))
+def tool_results_keep_images_in_place(build_tool_message=None) -> bool:
+    """Does the agent library keep each tool-result image tied to its text?
 
-    result: dict[str, dict[int, str]] = {}
-    for (sid, page, _path), page_text in zip(wanted, downloaded):
-        if page_text is not None:
-            result.setdefault(sid, {})[page] = page_text
-    return result
+    A role-"tool" message must be a string, so the agent library splits a
+    tool result of text and images into the text and a separate message of
+    images. Page citations in image mode put a "[k] <name>, PDF page <n>"
+    label directly before each image; that label still names its image after
+    the split only if the library marks where each image was in the text and
+    puts the same mark before the image. Without it, labels and images are
+    paired only by order, which a page without an image breaks.
+
+    This checks the behaviour itself, on the library's own message builder
+    (``build_tool_message``; default: the installed library's, cached), not
+    its version: a two-label, two-image result must come back with a
+    distinct mark before each image that appears in the tool text after that
+    image's label and before the next. Any error means no.
+    """
+    if build_tool_message is None:
+        return _installed_tool_results_keep_images_in_place()
+    first, second = _IMAGE_PROBE_LABELS
+    result = [
+        {"type": "text", "text": first},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "text", "text": second},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}},
+    ]
+    try:
+        tool_msg, images_msg = build_tool_message("probe", result, "knowledge_search")
+        tool_text = tool_msg["content"]
+        parts = images_msg["content"]
+        marks = []
+        for i, part in enumerate(parts):
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                before = parts[i - 1] if i > 0 else None
+                if not isinstance(before, dict) or before.get("type") != "text":
+                    return False
+                marks.append(before["text"].strip())
+        if len(marks) != 2 or marks[0] == marks[1] or set(marks) & set(_IMAGE_PROBE_LABELS):
+            return False
+        at_first, at_second = tool_text.find(first), tool_text.find(second)
+        mark_one, mark_two = tool_text.find(marks[0]), tool_text.find(marks[1])
+        return -1 < at_first < mark_one < at_second < mark_two
+    except Exception:
+        return False
+
+
+@functools.cache
+def _log_image_page_fallback() -> None:
+    """Logged once per process: the cause is the installed library, not the run."""
+    logger.warning(
+        "Image-mode knowledge bases are cited by item, not by page: the installed "
+        "agent library does not keep tool-result images next to their labels"
+    )
 
 
 def _batch_fetch_source_metadata(
@@ -1037,14 +1169,37 @@ def execute_retrieval(
     page_kbs: frozenset[str] = frozenset()
     if register_items is not None and register_page is not None:
         page_kbs = _page_granularity_kbs(knowledge_base_configs, kb_retrieval_configs)
+    image_page_kbs = {kb for kb in page_kbs if per_kb_context_mode.get(kb) == "image"}
+    if image_page_kbs and not tool_results_keep_images_in_place():
+        # Their labels would reach the model apart from their images.
+        _log_image_page_fallback()
+        page_kbs = page_kbs - image_page_kbs
     page_citations: PageCitations | None = None
     if page_kbs and any(item.knowledge_base_id in page_kbs for item in all_items):
-        page_items = [item for item in all_items if item.knowledge_base_id in page_kbs]
+        # Text-mode page hits show their page texts, so those are loaded up
+        # front, in parallel; image-mode hits load a page's text only when it
+        # is shown as text (a fallback).
+        loader = PageTextLoader(db_session)
+        text_page_items = [
+            item
+            for item in all_items
+            if item.knowledge_base_id in page_kbs
+            and per_kb_context_mode.get(item.knowledge_base_id) != "image"
+        ]
+
+        def _register_item_fallback(item: RetrievedItem) -> int:
+            logger.debug("Page-cited hit %s shown by its item label", item.item_id)
+            marked = dataclasses.replace(
+                item, meta={**(item.meta or {}), "citation_granularity": "item_fallback"}
+            )
+            return register_items([marked])[0]
+
         page_citations = PageCitations(
             knowledge_base_ids=page_kbs,
             register_page=register_page,
-            register_item=lambda item: register_items([item])[0],
-            page_texts=_resolve_page_texts(db_session, page_items),
+            register_item=_register_item_fallback,
+            page_texts=loader.prefetch(text_page_items) if text_page_items else {},
+            load_page_texts=loader.load,
         )
         item_positions = [
             i for i, item in enumerate(all_items) if item.knowledge_base_id not in page_kbs
