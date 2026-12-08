@@ -71,7 +71,7 @@ class Recorder:
     """A run's registry, recording what the formatter registered."""
 
     def __init__(self, registry: CitationRegistry | None = None) -> None:
-        self.registry = registry or CitationRegistry()
+        self.registry = registry if registry is not None else CitationRegistry()
         self.pages: list[tuple[str, int]] = []
         self.items: list[str] = []
 

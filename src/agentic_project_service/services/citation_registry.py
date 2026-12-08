@@ -2,8 +2,9 @@
 
 Every unit a run can cite gets the next integer key, starting at 1. A unit is
 a knowledge-base chunk, an item inside a tool's JSON result, or a whole tool
-result. Keys are never reused or deduplicated, so a key the model writes names
-exactly one unit of this run.
+result. Keys are not deduplicated, so a key the model writes names exactly one
+unit of this run. The one exception is a page unit (``register_page``): one
+PDF page of one source has one key per run, however often it is shown.
 
 The registry is bound to the run through ``citation_registry_var``, and tool
 handlers read it when they are called. The agent loop runs concurrency-safe
@@ -17,7 +18,7 @@ from __future__ import annotations
 import contextvars
 import threading
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agentic.knowledge.models import RetrievedItem
@@ -55,10 +56,33 @@ class CitationRegistry:
     def __init__(self, on_register: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._units: list[CitationUnit] = []
+        self._page_keys: dict[tuple[str | None, int], int] = {}
         self._on_register = on_register
 
     def register(self, unit: CitationUnit) -> int:
         return self.register_many([unit])[0]
+
+    def register_page(self, unit: CitationUnit) -> int:
+        """Key of one PDF page of one source (``unit.meta["page"]``).
+
+        The first unit registered for a (``source_id``, page) pair gets the
+        next key; any later one for the same pair returns that key and is not
+        stored, so a page shown again in the run (by another hit or another
+        search) keeps the key the model already saw.
+        """
+        page = (unit.meta or {}).get("page")
+        if not isinstance(page, int) or isinstance(page, bool):
+            raise TypeError("a page unit needs an integer meta['page']")
+        pair = (unit.source_id, page)
+        with self._lock:
+            existing = self._page_keys.get(pair)
+            if existing is not None:
+                return existing
+            self._units.append(unit)
+            key = len(self._units)
+            self._page_keys[pair] = key
+        self._announce([(key, unit)])
+        return key
 
     def register_many(self, units: Iterable[CitationUnit]) -> list[int]:
         """Register units in order; their keys are contiguous.
@@ -74,19 +98,23 @@ class CitationRegistry:
             first = len(self._units) + 1
             self._units.extend(batch)
         keys = list(range(first, first + len(batch)))
-        if self._on_register is not None:
-            for key, unit in zip(keys, batch):
-                self._on_register(
-                    {
-                        "type": "citation_registered",
-                        "key": key,
-                        "kind": unit.kind,
-                        "tool_name": unit.tool_name,
-                        "title": unit.title,
-                        "url": unit.url,
-                    }
-                )
+        self._announce(zip(keys, batch))
         return keys
+
+    def _announce(self, registered: Iterable[tuple[int, CitationUnit]]) -> None:
+        if self._on_register is None:
+            return
+        for key, unit in registered:
+            self._on_register(
+                {
+                    "type": "citation_registered",
+                    "key": key,
+                    "kind": unit.kind,
+                    "tool_name": unit.tool_name,
+                    "title": unit.title,
+                    "url": unit.url,
+                }
+            )
 
     def __len__(self) -> int:
         with self._lock:
@@ -161,6 +189,33 @@ def kb_chunk_unit_from_item(
         text_excerpt=(item.text or "")[:TEXT_EXCERPT_MAX_LEN],
         meta=meta,
     )
+
+
+def kb_page_unit_from_item(
+    item: RetrievedItem,
+    page: int,
+    page_text: str | None,
+    *,
+    tool_name: str | None,
+    call_id: str | None,
+) -> CitationUnit:
+    """A unit for one PDF page of a retrieved item (page citation granularity).
+
+    Like ``kb_chunk_unit_from_item``, with ``meta`` narrowed to the one page
+    and marked ``citation_granularity: "page"``. The excerpt is the start of
+    that page's own text when it is known, else of the item's text.
+    """
+    base = kb_chunk_unit_from_item(item, tool_name=tool_name, call_id=call_id)
+    meta = {
+        **base.meta,
+        "page": page,
+        "pages": [page],
+        "start_page": page,
+        "end_page": page,
+        "citation_granularity": "page",
+    }
+    excerpt = page_text[:TEXT_EXCERPT_MAX_LEN] if page_text else base.text_excerpt
+    return replace(base, meta=meta, text_excerpt=excerpt)
 
 
 def kb_chunk_unit_from_context(entry: dict[str, Any]) -> CitationUnit:

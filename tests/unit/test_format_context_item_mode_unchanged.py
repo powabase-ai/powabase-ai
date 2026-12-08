@@ -44,13 +44,14 @@ def test_default_output_matches_the_recording(name):
     assert diagnostics == GOLDEN[name]["diagnostics"]
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
+# Page granularity applies to grouped output only.
+GROUPED = sorted(name for name, kwargs in CASES.items() if kwargs.get("group_by_document", True))
+
+
+@pytest.mark.parametrize("name", GROUPED)
 def test_page_options_for_other_knowledge_bases_change_nothing(name):
-    kwargs = dict(CASES[name])
-    if kwargs.get("group_by_document") is False:
-        pytest.skip("page granularity applies to grouped output only")
     context, diagnostics = format_items_as_context(
-        **kwargs,
+        **CASES[name],
         page_citations=PageCitations(
             knowledge_base_ids=frozenset({"kb-not-in-results"}),
             register_page=_unexpected,

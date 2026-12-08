@@ -125,7 +125,7 @@ class TestRegisterPage:
 
     def test_a_unit_without_a_page_is_refused(self):
         registry = CitationRegistry()
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             registry.register_page(kb_chunk_unit_from_item(_item(), tool_name=None, call_id=None))
 
 

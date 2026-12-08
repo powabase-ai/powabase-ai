@@ -23,6 +23,8 @@ from ..db import AI_SCHEMA
 from .settings_registry import get_setting
 from ..models.tenant import ContextHandlerStatus
 from .knowledge_search import (
+    CITATION_GRANULARITIES,
+    PageCitations,
     _coerce_kb_config,
     _is_structural_item,
     _is_structural_meta,
@@ -416,6 +418,77 @@ def _resolve_page_images(
     return result
 
 
+_PAGE_TEXT_DOWNLOAD_WORKERS = 10
+
+
+def _resolve_page_texts(
+    db_session: Session,
+    items: list[RetrievedItem],
+) -> dict[str, dict[int, str]]:
+    """Each page's own text, for the pages the items cover.
+
+    Reads the sources' ``page_text`` derivatives (one stored text per PDF
+    page, written at extraction) and downloads only the pages the items name
+    (``_pages_for_item``). A page whose text is missing or fails to download
+    is left out, which makes a hit covering it fall back to its item label.
+
+    Returns:
+        Mapping of source_id -> {page: text}.
+    """
+    needed: dict[str, set[int]] = {}
+    for item in items:
+        if item.source_id and not _is_structural_item(item):
+            pages = _pages_for_item(item)
+            if pages:
+                needed.setdefault(item.source_id, set()).update(pages)
+    if not needed:
+        return {}
+
+    source_ids = list(needed)
+    placeholders = ", ".join(f":sid_{i}" for i in range(len(source_ids)))
+    params = {f"sid_{i}": sid for i, sid in enumerate(source_ids)}
+    rows = db_session.execute(
+        text(f'SELECT id, derivatives FROM "{AI_SCHEMA}".sources WHERE id IN ({placeholders})'),
+        params,
+    ).fetchall()
+
+    wanted: list[tuple[str, int, str]] = []
+    for row in rows:
+        sid = str(row[0])
+        records = (row[1] or {}).get("page_text") or []
+        for rec in records:
+            page = rec.get("page") if isinstance(rec, dict) else None
+            path = rec.get("storage_path") if isinstance(rec, dict) else None
+            if page in needed.get(sid, ()) and path:
+                wanted.append((sid, page, path))
+    if not wanted:
+        return {}
+
+    try:
+        storage = get_storage()
+    except Exception as e:
+        logger.warning("Failed to initialize storage for page texts: %s", e)
+        return {}
+
+    def _download(entry: tuple[str, int, str]) -> str | None:
+        sid, page, path = entry
+        try:
+            return storage.download_from_path(path).decode("utf-8")
+        except Exception as e:
+            logger.warning("Failed to load page text for source %s page %s: %s", sid, page, e)
+            return None
+
+    workers = min(len(wanted), _PAGE_TEXT_DOWNLOAD_WORKERS)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        downloaded = list(pool.map(_download, wanted))
+
+    result: dict[str, dict[int, str]] = {}
+    for (sid, page, _path), page_text in zip(wanted, downloaded):
+        if page_text is not None:
+            result.setdefault(sid, {})[page] = page_text
+    return result
+
+
 def _batch_fetch_source_metadata(
     db_session: Session,
     all_items: list[RetrievedItem],
@@ -619,6 +692,9 @@ def _load_kb_configs(
 # Config key carrying a run's per-request context_mode override. Reserved: set
 # only by the runtime-KB tool build, never accepted from caller input.
 RUNTIME_CONTEXT_MODE_KEY = "_runtime_context_mode"
+# Same, for a runtime entry's citation_granularity.
+RUNTIME_CITATION_GRANULARITY_KEY = "_runtime_citation_granularity"
+_RESERVED_KB_KEYS = frozenset({RUNTIME_CONTEXT_MODE_KEY, RUNTIME_CITATION_GRANULARITY_KEY})
 
 
 def strip_reserved_kb_keys(configs: Any) -> Any:
@@ -626,9 +702,34 @@ def strip_reserved_kb_keys(configs: Any) -> Any:
     if not isinstance(configs, list):
         return configs
     return [
-        {k: v for k, v in c.items() if k != RUNTIME_CONTEXT_MODE_KEY} if isinstance(c, dict) else c
+        {k: v for k, v in c.items() if k not in _RESERVED_KB_KEYS} if isinstance(c, dict) else c
         for c in configs
     ]
+
+
+def _page_granularity_kbs(
+    knowledge_base_configs: list[dict[str, Any]],
+    kb_retrieval_configs: dict[str, dict],
+) -> frozenset[str]:
+    """Knowledge bases whose hits are cited by PDF page in this retrieval.
+
+    A KB's stored ``retrieval_config.citation_granularity``, overridden by a
+    runtime entry's (``RUNTIME_CITATION_GRANULARITY_KEY``). Anything but
+    ``"page"`` means item granularity.
+    """
+    granularity: dict[str, Any] = {}
+    for kb_config in knowledge_base_configs:
+        kb_id = kb_config.get("id")
+        if not kb_id:
+            continue
+        stored = (kb_retrieval_configs.get(kb_id) or {}).get("citation_granularity")
+        if stored is not None and stored not in CITATION_GRANULARITIES:
+            logger.warning("KB %s: unknown citation_granularity %r; citing by item", kb_id, stored)
+        granularity[kb_id] = stored
+        override = kb_config.get(RUNTIME_CITATION_GRANULARITY_KEY)
+        if override in CITATION_GRANULARITIES:
+            granularity[kb_id] = override
+    return frozenset(kb_id for kb_id, value in granularity.items() if value == "page")
 
 
 def execute_retrieval(
@@ -638,6 +739,7 @@ def execute_retrieval(
     max_context_tokens: int | None = None,
     session_history: list[dict[str, Any]] | None = None,
     register_items: Callable[[list[RetrievedItem]], list[int]] | None = None,
+    register_page: Callable[[RetrievedItem, int, str | None], int] | None = None,
 ) -> dict[str, Any]:
     """
     Core retrieval orchestration over one or more knowledge bases.
@@ -654,6 +756,15 @@ def execute_retrieval(
         register_items: Optional. Called once with every retrieved item, in
             score order; returns the run-wide citation key for each, which
             labels the formatted context and is recorded as ``citation_key``.
+        register_page: Optional. With ``register_items``, turns on page
+            citation granularity for the knowledge bases configured with
+            ``citation_granularity: "page"``: their hits are not passed to
+            ``register_items`` up front; instead each PDF page shown gets
+            its key from ``register_page(item, page, page_text)``, recorded
+            as ``page_citation_keys``. A page hit shown by its item label
+            (no per-page text) gets its key from ``register_items([item])``
+            when it is shown. Without both callbacks every knowledge base
+            is cited by item.
 
     Returns:
         Dict with keys: formatted_context, retrieved_context, metadata, errors, status
@@ -916,8 +1027,30 @@ def execute_retrieval(
             sum(len(v) for v in source_image_map.values()),
         )
 
-    # 3. Format context with token limiting
-    labels = register_items(all_items) if register_items is not None and all_items else None
+    # 3. Format context with token limiting. Hits cited by page are not
+    # registered here: each page gets its key when it is shown.
+    page_kbs: frozenset[str] = frozenset()
+    if register_items is not None and register_page is not None:
+        page_kbs = _page_granularity_kbs(knowledge_base_configs, kb_retrieval_configs)
+    page_citations: PageCitations | None = None
+    if page_kbs and any(item.knowledge_base_id in page_kbs for item in all_items):
+        page_items = [item for item in all_items if item.knowledge_base_id in page_kbs]
+        page_citations = PageCitations(
+            knowledge_base_ids=page_kbs,
+            register_page=register_page,
+            register_item=lambda item: register_items([item])[0],
+            page_texts=_resolve_page_texts(db_session, page_items),
+        )
+        item_positions = [
+            i for i, item in enumerate(all_items) if item.knowledge_base_id not in page_kbs
+        ]
+        labels: list[int | None] | None = [None] * len(all_items)
+        if item_positions:
+            item_labels = register_items([all_items[i] for i in item_positions])
+            for position, key in zip(item_positions, item_labels):
+                labels[position] = key
+    else:
+        labels = register_items(all_items) if register_items is not None and all_items else None
     formatted_context, diagnostics = format_items_as_context(
         all_items,
         max_tokens=max_context_tokens,
@@ -927,6 +1060,7 @@ def execute_retrieval(
         group_by_document=True,
         labels=labels,
         overflow_text_max_tokens=get_setting("KB_IMAGE_TEXT_FALLBACK_MAX_TOKENS"),
+        page_citations=page_citations,
     )
 
     logger.info(
@@ -1047,7 +1181,16 @@ def execute_retrieval(
 
     if labels is not None:
         for idx, item_dict in enumerate(retrieved_items_list):
-            item_dict["citation_key"] = labels[idx]
+            if labels[idx] is not None:
+                item_dict["citation_key"] = labels[idx]
+    if page_citations is not None:
+        for entry in diagnostics.get("item_citation_keys", []):
+            retrieved_items_list[entry["index"]]["citation_key"] = entry["key"]
+        for entry in diagnostics.get("page_citations", []):
+            keys = retrieved_items_list[entry["index"]].setdefault("page_citation_keys", [])
+            pair = {"page": entry["page"], "key": entry["key"]}
+            if pair not in keys:
+                keys.append(pair)
 
     retrieved_context = [{"_type": "retrieval_diagnostics", **diagnostics}] + retrieved_items_list
 
@@ -1617,6 +1760,7 @@ def create_and_execute(
     max_context_tokens: int | None = None,
     session_history: list[dict[str, Any]] | None = None,
     register_items: Callable[[list[RetrievedItem]], list[int]] | None = None,
+    register_page: Callable[[RetrievedItem, int, str | None], int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Convenience function: execute retrieval then persist the result.
@@ -1631,6 +1775,7 @@ def create_and_execute(
         max_context_tokens=max_context_tokens,
         session_history=session_history,
         register_items=register_items,
+        register_page=register_page,
     )
 
     handler_id = persist_context_handler(

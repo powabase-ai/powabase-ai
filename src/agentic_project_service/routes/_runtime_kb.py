@@ -18,6 +18,8 @@ _VALID_RETRIEVAL_METHODS = {"vector_search", "full_text", "hybrid", "tree_search
 
 _VALID_CONTEXT_MODES = ("text", "image")
 
+_VALID_CITATION_GRANULARITIES = ("item", "page")
+
 _ALLOWED_ENTRY_KEYS = {
     "id",
     "top_k",
@@ -27,6 +29,7 @@ _ALLOWED_ENTRY_KEYS = {
     "source_ids",
     "max_context_tokens",
     "context_mode",
+    "citation_granularity",
     "agent_ids",
 }
 
@@ -166,6 +169,14 @@ def validate_runtime_knowledge_bases(
             if context_mode not in _VALID_CONTEXT_MODES:
                 return [], f"invalid context_mode: {context_mode!r}"
             entry["context_mode"] = context_mode
+
+        # Overrides the knowledge base's stored retrieval_config
+        # .citation_granularity for this run only; null means absent.
+        citation_granularity = entry.pop("citation_granularity", None)
+        if citation_granularity is not None:
+            if citation_granularity not in _VALID_CITATION_GRANULARITIES:
+                return [], f"invalid citation_granularity: {citation_granularity!r}"
+            entry["citation_granularity"] = citation_granularity
 
         source_ids = entry.get("source_ids")
         if source_ids is not None:
