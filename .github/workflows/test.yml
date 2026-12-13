@@ -173,6 +173,9 @@ jobs:
       # agent without tools shows and stores for an answer agentic's answer
       # rule cleans: as written before the agentic release that applies the
       # rule in Agent.stream(), cleaned from it on.
+      # tests/route/test_orchestration_answer.py runs the real engine with a
+      # scripted model and pins that an orchestration's answer is its
+      # supervisor's final answer, not every agent's streamed text.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -215,6 +218,7 @@ jobs:
             "tests/route/test_orchestration_streaming.py::TestWithheldStreamedAnswer" \
             "tests/route/test_orchestration_streaming.py::TestProviderKeyMissingOnTheStream" \
             "tests/route/test_agent_streaming.py::TestToolLessStreamedAnswerIsCleaned" \
+            tests/route/test_orchestration_answer.py \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"

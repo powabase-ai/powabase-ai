@@ -1026,6 +1026,11 @@ def run_orchestration_stream(orch_id: str):
     configured on the orchestration's agents. An end user may continue only
     their own session of this orchestration; any other existing `session_id`
     answers 404.
+
+    The run's answer (`complete.content`, the terminal `chunk`, the stored run
+    and the history later turns replay) is the orchestration's output: for the
+    supervisor strategy, the supervisor's final answer. `content_delta` events
+    stream every agent's text as it is written, sub-agents' included.
     """
     data = request.get_json()
     message = data.get("message")
@@ -1092,12 +1097,11 @@ def run_orchestration_stream(orch_id: str):
         event_queue = queue.Queue()
 
         # Streaming flag + content buffer + delta counter — initialized once at
-        # request entry (issue #106 / Task 13). The buffer accumulates
-        # ``content_delta`` payloads across all step iterations and feeds three
-        # downstream uses: the terminal SSE ``chunk`` event, the ``complete``
-        # event's ``content`` field, and the persisted ``run.content`` column.
-        # ``events_for_db`` is declared here too so the outer failure handler
-        # can pass it to ``update_orchestration_run`` (M2 v3).
+        # request entry. The buffer accumulates every ``content_delta`` of the
+        # run, the supervisor's and its sub-agents', for the completion log
+        # line only: the run's answer is the orchestration's output content
+        # (see below). ``events_for_db`` is declared here too so the outer
+        # failure handler can pass it to ``update_orchestration_run``.
         streaming_enabled = os.getenv("AGENT_LLM_STREAMING_ENABLED", "true").lower() == "true"
         content_buffer = ""
         delta_count = 0
@@ -1376,37 +1380,33 @@ def run_orchestration_stream(orch_id: str):
 
             output = result_holder[0]
 
-            # β: terminal chunk + complete + persist all use the same
-            # final_content to keep live SSE, post-complete refetch, and
-            # reload-from-DB consistent (B1 fix). EXCEPTION: when a PreResponse
-            # hook edited/blocked the answer, the streamed buffer holds the
-            # pre-edit text, so the terminal artifacts intentionally diverge to
-            # the vetted output.content below (stream-then-correct).
-            final_content = content_buffer if streaming_enabled else output.content
-            if (
-                streaming_enabled
-                and output.content is not None
-                and _preresponse_edited(events_for_db)
-            ):
-                # Live clients already received the pre-edit tokens; only the
-                # persisted row + terminal complete/chunk carry the correction.
-                logger.warning(
-                    "PreResponse hook edited a STREAMED orchestration answer "
-                    "(run=%s); live clients saw pre-hook content before the "
-                    "correction.",
-                    run_id,
-                )
-                final_content = output.content
-            if streaming_enabled and _final_answer_withheld(events_for_db):
-                # Live clients already received the withheld tokens; the
-                # terminal chunk and the persisted row carry no answer, as
-                # for an empty one.
-                logger.warning(
-                    "agentic withheld a STREAMED orchestration answer (run=%s); "
-                    "live clients saw it before the correction.",
-                    run_id,
-                )
-                final_content = output.content or ""
+            # The run's answer is the orchestration's output content: for the
+            # supervisor strategy, the supervisor's final answer (its last
+            # step), already cleaned by agentic's final-answer rule and edited
+            # by any PreResponse hook. The stream also carried every
+            # sub-agent's deltas and the supervisor's prose of steps that
+            # ended in a delegation; none of that is the answer. The terminal
+            # chunk corrects a client that joined every delta, and the stored
+            # run, which later turns replay as history, holds the answer alone.
+            final_content = output.content
+            if streaming_enabled:
+                if output.content is not None and _preresponse_edited(events_for_db):
+                    logger.warning(
+                        "PreResponse hook edited a STREAMED orchestration answer "
+                        "(run=%s); live clients saw pre-hook content before the "
+                        "correction.",
+                        run_id,
+                    )
+                if _final_answer_withheld(events_for_db):
+                    logger.warning(
+                        "agentic withheld a STREAMED answer in orchestration run %s; "
+                        "live clients saw it before the correction.",
+                        run_id,
+                    )
+                if final_content is None:
+                    # As for an empty answer: the terminal chunk and the
+                    # stored run carry "".
+                    final_content = ""
 
             # M7 observability log — one line per terminal-of-run
             duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
