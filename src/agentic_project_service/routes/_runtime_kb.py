@@ -80,6 +80,32 @@ def _parse_agent_ids(value):
     return normalized, None
 
 
+def _repeated_kb_error(kb_id, earlier, agent_ids, scoped):
+    """Why a knowledge base id given again is not allowed, or None if it is.
+
+    ``earlier`` holds the agent-id sets of the entries already seen for
+    ``kb_id`` (``None`` for an entry without ``agent_ids``). An id may repeat
+    only on an orchestration run, when every entry for it carries
+    ``agent_ids`` and no agent is named by two of them, so that each agent
+    still gets at most one entry per knowledge base (e.g. the same knowledge
+    base filtered to different ``source_ids`` for different agents).
+    """
+    if not scoped:
+        return f"duplicate knowledge base id: {kb_id}"
+    if agent_ids is None or any(seen is None for seen in earlier):
+        return (
+            f"duplicate knowledge base id: {kb_id} (a knowledge base may repeat only "
+            "when every entry for it has 'agent_ids')"
+        )
+    overlap = {a for a in agent_ids if any(a in seen for seen in earlier)}
+    if overlap:
+        return (
+            f"knowledge base {kb_id} is given more than once for agent(s): "
+            f"{', '.join(sorted(overlap))}"
+        )
+    return None
+
+
 def validate_runtime_knowledge_bases(
     data,
     db_session,
@@ -91,7 +117,9 @@ def validate_runtime_knowledge_bases(
 
     ``allowed_agent_ids`` is given on orchestration runs only: the canonical
     agent ids (``agents.id``) of the agents in the orchestration. An entry's ``agent_ids`` must name
-    only those; on agent runs (``None``) the key is rejected.
+    only those; on agent runs (``None``) the key is rejected. A knowledge base
+    id may appear in several entries only when each of them names disjoint
+    ``agent_ids`` (see ``_repeated_kb_error``).
     """
     raw = data.get("runtime_knowledge_bases")
     if raw is None:
@@ -102,7 +130,8 @@ def validate_runtime_knowledge_bases(
         return [], f"'runtime_knowledge_bases' accepts at most {RUNTIME_KB_MAX_ENTRIES} entries"
 
     normalized_entries = []
-    seen_ids: set[str] = set()
+    # kb id -> the agent-id set of each entry seen for it (None: unscoped)
+    agents_by_kb: dict[str, list[set[str] | None]] = {}
     for entry in raw:
         if not isinstance(entry, dict) or not entry.get("id"):
             return [], "each 'runtime_knowledge_bases' entry must be an object with an 'id'"
@@ -113,10 +142,6 @@ def validate_runtime_knowledge_bases(
             norm_id = _normalize_uuid(entry["id"])
         except (ValueError, AttributeError, TypeError):
             return [], f"invalid knowledge base id: {entry.get('id')!r}"
-        if norm_id in seen_ids:
-            return [], f"duplicate knowledge base id: {norm_id}"
-        seen_ids.add(norm_id)
-
         entry = dict(entry)  # build a normalized copy; never mutate the caller's object
         entry["id"] = norm_id
 
@@ -199,9 +224,19 @@ def validate_runtime_knowledge_bases(
                 return [], f"agent_ids not in this orchestration: {', '.join(unknown)}"
             entry["agent_ids"] = normalized_agent_ids
 
+        entry_agents = set(entry["agent_ids"]) if "agent_ids" in entry else None
+        earlier = agents_by_kb.setdefault(norm_id, [])
+        if earlier:
+            err = _repeated_kb_error(
+                norm_id, earlier, entry_agents, scoped=allowed_agent_ids is not None
+            )
+            if err:
+                return [], err
+        earlier.append(entry_agents)
+
         normalized_entries.append(entry)
 
-    ids = [entry["id"] for entry in normalized_entries]
+    ids = list(agents_by_kb)  # each knowledge base once, in request order
     rows = db_session.execute(
         text(f'SELECT id FROM "{ai_schema}".knowledge_bases WHERE id = ANY(:ids)'),
         {"ids": ids},

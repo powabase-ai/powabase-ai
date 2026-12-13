@@ -1012,7 +1012,10 @@ def run_orchestration_stream(orch_id: str):
     entry may carry `agent_ids` (the agent ids, i.e. `agents.id`, of agents in
     this orchestration; any other id 400s): it then reaches only those
     sub-agents. Entries without
-    it reach every sub-agent. Combinable
+    it reach every sub-agent. The same knowledge base may appear in several
+    entries only when every one of them carries `agent_ids` and no agent is
+    named twice, e.g. to give each agent its own `source_ids` filter on one
+    knowledge base; any other repeat 400s. Combinable
     with the context fields; combined with the preload `knowledge_bases`
     field, BOTH retrievals run (no dedup) and the run's `context_handler_id`
     still points at the preload one. `max_context_tokens` is honored only

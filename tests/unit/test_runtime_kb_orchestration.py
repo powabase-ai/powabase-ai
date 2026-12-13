@@ -247,3 +247,48 @@ def test_orchestration_agent_ids_of_a_malformed_id_is_empty():
     from agentic_project_service.routes import orchestrations as orchestrations_route
 
     assert orchestrations_route._orchestration_agent_ids("not-a-uuid") == set()
+
+
+_S1 = "11111111-1111-4111-8111-111111111111"
+_S2 = "22222222-2222-4222-8222-222222222222"
+
+
+def test_one_kb_reaches_each_agent_with_its_own_source_filter(monkeypatch):
+    calls = _scoped_setup(monkeypatch)
+    runtime = [
+        {"id": _KB, "agent_ids": [_A], "source_ids": [_S1]},
+        {"id": _KB, "agent_ids": [_B], "source_ids": [_S2]},
+    ]
+    orch_service.build_orchestration(
+        "orch-1", runtime_kb_configs=runtime, caller=ToolCaller.service()
+    )
+    by_agent = {agent_id: kwargs["runtime_kb_configs"] for agent_id, kwargs in calls}
+    assert by_agent[_A] == [{"id": _KB, "source_ids": [_S1]}]
+    assert by_agent[_B] == [{"id": _KB, "source_ids": [_S2]}]
+
+
+def test_the_route_accepts_one_kb_repeated_for_disjoint_agents():
+    body = {
+        "message": "hi",
+        "runtime_knowledge_bases": [
+            {"id": _KB, "agent_ids": [_A]},
+            {"id": _KB, "agent_ids": [_B]},
+        ],
+    }
+    resp, _ = _run_stream(body, return_value={_A, _B})
+    assert resp is None
+
+
+def test_the_route_rejects_one_kb_repeated_for_the_same_agent():
+    body = {
+        "message": "hi",
+        "runtime_knowledge_bases": [
+            {"id": _KB, "agent_ids": [_A]},
+            {"id": _KB, "agent_ids": [_A, _B]},
+        ],
+    }
+    resp, _ = _run_stream(body, return_value={_A, _B})
+    assert resp.status_code == 400
+    assert resp.get_json() == {
+        "error": f"knowledge base {_KB} is given more than once for agent(s): {_A}"
+    }
