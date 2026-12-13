@@ -112,6 +112,14 @@ def _make_completed_output(execution_id: str, content: str = "last-step content"
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _openai_key(monkeypatch):
+    """The run's entry check wants a key for the agents' provider (the
+    fixtures use an OpenAI model); without one every run answers 400 before
+    anything under test happens. No test here calls a provider."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+
 @pytest.fixture
 def orch_with_agent(app):
     agent_id = _create_agent(app, "Alpha")
@@ -712,6 +720,119 @@ class TestWithheldStreamedAnswer:
         chunks = [e for e in events if e.get("event") == "chunk"]
         assert [c["content"] for c in chunks] == ["Done."]
         assert row[0] == "Done."
+
+
+class TestRunWithoutOutputContent:
+    """A run whose output has no content (it failed, or the supervisor's
+    final step wrote nothing) keeps the supervisor's own last text. Events an
+    engine stamps with ``depth`` are told apart by it; a redacted or blocked
+    answer is never brought back."""
+
+    def _run(self, client, app, orch_id, auth_headers, emit, status="failed", content=None):
+        from agentic.execution.status import ExecutionStatus
+
+        def fake_run(input, context=None, **kwargs):
+            context.emit_event({"type": "orchestration_started", "strategy": "supervisor"})
+            emit(context)
+            out = _make_completed_output(context.execution_id, content)
+            if status == "failed":
+                out.status = ExecutionStatus.FAILED
+                out.error = "the model's stream broke"
+            return out
+
+        with patch(
+            "agentic.orchestration.orchestration.Orchestration.run",
+            side_effect=fake_run,
+        ):
+            resp = client.post(
+                f"/api/orchestrations/{orch_id}/run/stream",
+                json={"message": "go"},
+                headers=auth_headers,
+                buffered=True,
+            )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.get_data())
+        with app.app_context():
+            stored = db.session.execute(
+                text('SELECT content FROM "ai".orchestration_runs WHERE orchestration_id = :oid'),
+                {"oid": orch_id},
+            ).scalar_one()
+        complete = next(e for e in events if e.get("event") == "complete")
+        chunks = [e["content"] for e in events if e.get("event") == "chunk"]
+        return complete, chunks, stored
+
+    def test_stamped_events_are_told_apart_by_depth(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+
+        def emit(context):
+            context.emit_event({"type": "step_started", "step": 1, "depth": 0})
+            context.emit_event({"type": "content_delta", "delta": "Own text. ", "depth": 0})
+            context.emit_event({"type": "content_delta", "delta": "Sub text. ", "depth": 1})
+            context.emit_event({"type": "chunk", "content": "Sub partial", "depth": 1})
+
+        complete, chunks, stored = self._run(client, app, orch_with_agent, auth_headers, emit)
+
+        assert complete["status"] == "failed"
+        assert complete["error"] == "the model's stream broke"
+        assert (complete["content"], chunks[-1], stored) == ("Own text. ",) * 3
+
+    def test_unstamped_events_are_told_apart_by_the_delegation_they_arrive_in(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+
+        def emit(context):
+            context.emit_event({"type": "step_started", "step": 1})
+            context.emit_event({"type": "content_delta", "delta": "Own text. "})
+            context.emit_event({"type": "delegation_started", "agent": "Alpha"})
+            context.emit_event({"type": "step_started", "step": 1})
+            context.emit_event({"type": "content_delta", "delta": "Sub text. "})
+            context.emit_event({"type": "delegation_completed", "agent": "Alpha"})
+            context.emit_event({"type": "step_started", "step": 2})
+
+        complete, chunks, stored = self._run(
+            client, app, orch_with_agent, auth_headers, emit, status="completed", content=""
+        )
+
+        assert complete["status"] == "completed"
+        assert (complete["content"], chunks[-1], stored) == ("Own text. ",) * 3
+
+    def test_a_blocked_answer_is_not_brought_back(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+
+        def emit(context):
+            context.emit_event({"type": "content_delta", "delta": "The SSN is 123-45-6789."})
+            context.emit_event(
+                {
+                    "type": "hook_result",
+                    "hook_id": "h1",
+                    "hook_event": "PreResponse",
+                    "status": "succeeded",
+                    "modified": False,
+                    "blocked": True,
+                }
+            )
+
+        complete, chunks, stored = self._run(client, app, orch_with_agent, auth_headers, emit)
+
+        assert (complete["content"], chunks[-1], stored) == ("",) * 3
+
+    def test_nothing_is_made_up_when_streaming_is_off(
+        self, client, app, mock_auth, auth_headers, orch_with_agent, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+
+        complete, chunks, stored = self._run(
+            client, app, orch_with_agent, auth_headers, lambda context: None
+        )
+
+        assert complete["content"] is None
+        assert chunks == []
+        assert stored is None
 
 
 class TestProviderKeyMissingOnTheStream:

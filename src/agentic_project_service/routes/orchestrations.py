@@ -113,6 +113,68 @@ def _preresponse_edited(events) -> bool:
     return False
 
 
+class _PartialAnswer:
+    """What a streamed run falls back to when it ends without an answer.
+
+    A run that fails, or whose supervisor's final step writes nothing, has no
+    output content. Storing and sending "" would wipe text the user was
+    reading, so the answer falls back to the last partial answer:
+
+    * supervisor strategy: the text the supervisor itself last wrote, i.e.
+      the content deltas of its most recent step that wrote any, or the
+      partial text agentic preserved (its ``chunk`` event) when that step's
+      stream broke. A sub-agent's text is never used. An event is the
+      supervisor's own when it carries ``depth`` 0 or, from an engine that
+      does not stamp its events, when it arrives outside a
+      ``delegation_started`` .. ``delegation_completed`` pair;
+    * other strategies have no supervisor, and their agents' deltas can
+      interleave: the partial text agentic preserved for the last agent
+      whose stream broke (the last ``chunk`` event), on a failed run only.
+    """
+
+    def __init__(self):
+        # Set by the engine's own ``orchestration_started`` event.
+        self._supervised = False
+        self._open_delegations = 0
+        self._step = ""  # the supervisor's text in the step being streamed
+        self._earlier = ""  # its text in the latest earlier step that wrote any
+
+    def feed(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "orchestration_started":
+            self._supervised = event.get("strategy") == "supervisor"
+            return
+        if not self._supervised:
+            if kind == "chunk" and event.get("content"):
+                self._step = event["content"]
+            return
+        if kind == "delegation_started":
+            self._open_delegations += 1
+            return
+        if kind == "delegation_completed":
+            self._open_delegations = max(0, self._open_delegations - 1)
+            return
+        depth = event.get("depth")
+        if (depth if isinstance(depth, int) else self._open_delegations) > 0:
+            return
+        if kind == "step_started":
+            if self._step.strip():
+                self._earlier = self._step
+            self._step = ""
+        elif kind == "content_delta":
+            self._step += event.get("delta") or ""
+        elif kind == "chunk" and event.get("content"):
+            # agentic's own cleaned copy of the broken step's text.
+            self._step = event["content"]
+
+    def text(self, *, failed: bool) -> str:
+        if not self._supervised and not failed:
+            return ""
+        from agentic.llm import clean_final_answer
+
+        return clean_final_answer(self._step if self._step.strip() else self._earlier) or ""
+
+
 def _load_sub_agent_models(orch_id: str) -> list[str]:
     """Return the model strings for every sub-agent referenced by the orchestration.
 
@@ -201,11 +263,19 @@ def _tool_entity_error(orch: OrchestrationModel, entity_ref_id) -> str | None:
     tool = db.session.get(ToolModel, tool_id)
     if tool is None:
         return "entity_ref_id must be the id of a tool"
-    if tool.name.startswith("delegate_to_"):
-        # The supervisor's delegation tools are named delegate_to_<agent>;
-        # a tool of the same name would replace one of them.
-        return "a supervisor tool's name must not start with 'delegate_to_'"
-    return None
+    # Early feedback only: build_orchestration applies the same rule on every
+    # run, since a tool can be renamed after it was attached.
+    from ..services.orchestration import supervisor_tool_name_error
+
+    attached = OrchestrationEntityModel.query.filter_by(
+        orchestration_id=orch.id, entity_type="tool"
+    ).all()
+    taken = {
+        row.name
+        for row in (db.session.get(ToolModel, e.entity_ref_id) for e in attached)
+        if row is not None
+    }
+    return supervisor_tool_name_error(tool.name, taken)
 
 
 def _require_uuid(value: str, label: str = "id"):
@@ -420,19 +490,26 @@ def update_orchestration(orch_id):
         )
     if (
         "strategy" in data
-        and data.get("strategy") != "supervisor"
+        and orch.strategy == "supervisor"
+        and data.get("strategy") != orch.strategy
         and OrchestrationEntityModel.query.filter_by(
             orchestration_id=orch_id, entity_type="tool"
         ).first()
         is not None
     ):
         # Only the supervisor calls tool entities; another strategy would
-        # silently drop them.
+        # silently drop them. Only a change away from supervisor is refused:
+        # an orchestration of another strategy can hold tool entities stored
+        # before they were checked, and a PUT resending its unchanged
+        # strategy changes nothing. An entity whose tool was deleted counts
+        # too, though a run skips it; the message says to remove those as well.
         return (
             jsonify(
                 {
                     "error": "cannot change strategy away from supervisor while tool entities "
-                    "are configured; remove them first"
+                    "are configured; remove them first (DELETE "
+                    "/api/orchestrations/<id>/entities/<entity_id>), including any whose "
+                    "tool no longer exists"
                 }
             ),
             400,
@@ -475,6 +552,21 @@ def delete_orchestration(orch_id):
 @orchestrations_bp.route("/<orch_id>/entities", methods=["POST"])
 @require_service_role
 def add_entity(orch_id):
+    """Add an entity to an orchestration.
+
+    Body: ``{entity_type, entity_ref_id, role_description?, config?,
+    position?}``. ``entity_type`` ``"agent"`` names an agent the
+    orchestration runs or delegates to; ``"tool"`` names a tool (``ai.tools``)
+    the supervisor calls itself, on a supervisor-strategy orchestration only.
+
+    For a tool entity, ``role_description`` says when the supervisor should
+    use the tool: it is added, after a blank line, to the tool's own
+    description in what the supervisor's model reads. ``config`` is stored
+    but has no effect. The tool's name must not start with ``delegate_to_``
+    or equal the name of a tool this orchestration already has (400); a tool
+    renamed into either case later is left out of runs, with a warning in the
+    log, until it is renamed back.
+    """
     orch = db.session.get(OrchestrationModel, orch_id)
     if not orch:
         return jsonify({"error": "Orchestration not found"}), 404
@@ -873,6 +965,12 @@ def _caller_session_of(orch_id: str, session_id: str):
     with the same body, so the routes using this cannot enumerate sessions. The
     service role may use any session of the orchestration; an end user only
     their own (an ownerless session belongs to no end user).
+
+    Deleting an orchestration keeps its sessions and clears their
+    ``orchestration_id`` (ON DELETE SET NULL), so such a session belongs to no
+    ``orch_id`` any more. The service role may still use it, under any
+    ``orch_id`` that is a uuid: it could otherwise never be read or deleted.
+    An end user gets the 404.
     """
     shape_error = session_id_error(session_id)
     if shape_error:
@@ -882,8 +980,12 @@ def _caller_session_of(orch_id: str, session_id: str):
     except ValueError:
         return None, (jsonify(_SESSION_NOT_FOUND), 404)
     session = OrchestrationSessionModel.query.filter_by(session_id=session_id).first()
-    if session is None or session.orchestration_id is None:
+    if session is None:
         return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    if session.orchestration_id is None:
+        if not is_service_role_request():
+            return None, (jsonify(_SESSION_NOT_FOUND), 404)
+        return session, None
     if _uuid.UUID(str(session.orchestration_id)) != orch_uuid:
         return None, (jsonify(_SESSION_NOT_FOUND), 404)
     if not is_service_role_request():
@@ -896,16 +998,30 @@ def _caller_session_of(orch_id: str, session_id: str):
 @orchestrations_bp.route("/<orch_id>/sessions/<session_id>", methods=["GET"])
 @require_user_auth
 def get_orchestration_session(orch_id: str, session_id: str):
-    """One session of an orchestration: its owner, metadata, run count and
-    last activity, in the fields the session list uses."""
+    """One session of an orchestration.
+
+    Answers ``{session_id, orchestration_id, user_id, metadata, run_count,
+    last_activity_at, created_at, updated_at}``. ``session_id``, ``metadata``,
+    ``run_count``, ``last_activity_at`` and ``created_at`` are the session
+    list's fields with the list's values: ``last_activity_at`` is taken, as
+    there, from the run created last (its ``completed_at``, else
+    ``started_at``, else ``created_at``). The list's ``first_message`` is not
+    returned; ``orchestration_id``, ``user_id`` and ``updated_at`` are only
+    returned here. ``orchestration_id`` is null for a session whose
+    orchestration was deleted, which only the service role can read.
+    """
     session, denial = _caller_session_of(orch_id, session_id)
     if denial is not None:
         return denial
     stats = db.session.execute(
         text(
             f"""
-            SELECT count(*), max(coalesce(completed_at, started_at, created_at))
-            FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+            SELECT
+                (SELECT count(*) FROM "{AI_SCHEMA}".orchestration_runs
+                 WHERE session_id = :id),
+                (SELECT coalesce(completed_at, started_at, created_at)
+                 FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+                 ORDER BY coalesce(created_at, started_at) DESC NULLS LAST LIMIT 1)
             """
         ),
         {"id": str(session.id)},
@@ -913,7 +1029,9 @@ def get_orchestration_session(orch_id: str, session_id: str):
     return jsonify(
         {
             "session_id": session.session_id,
-            "orchestration_id": str(session.orchestration_id),
+            "orchestration_id": (
+                str(session.orchestration_id) if session.orchestration_id else None
+            ),
             "user_id": str(session.user_id) if session.user_id else None,
             "metadata": session.metadata_ or {},
             "run_count": int(stats[0]),
@@ -935,13 +1053,35 @@ def delete_orchestration_session(orch_id: str, session_id: str):
     with ON DELETE SET NULL, so they are deleted here first; they would
     otherwise outlive the conversation they were part of.
 
+    The session and its runs are locked first. Storing a delegated agent run
+    takes a key-share lock on its orchestration run (the foreign-key check of
+    the insert), and starting a run takes one on the session. So an insert
+    already in flight makes these locks wait until it commits, and the
+    deletes below see its row; an insert that starts later waits for the
+    delete and then fails its check, the row it points at being gone.
+    Without the locks, a delegated run committed between the two deletes
+    would be left with its link set to NULL, where no route finds it.
+
     Runs in flight are not checked: a run still streaming when its session is
     deleted fails to store its result.
+
+    The service role may also delete a session whose orchestration was
+    deleted (see ``_caller_session_of``).
     """
     session, denial = _caller_session_of(orch_id, session_id)
     if denial is not None:
         return denial
     params = {"id": str(session.id)}
+    db.session.execute(
+        text(f'SELECT id FROM "{AI_SCHEMA}".orchestration_sessions WHERE id = :id FOR UPDATE'),
+        params,
+    )
+    db.session.execute(
+        text(
+            f'SELECT id FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id FOR UPDATE'
+        ),
+        params,
+    )
     db.session.execute(
         text(
             f"""
@@ -1183,6 +1323,16 @@ def run_orchestration_stream(orch_id: str):
     supervisor strategy, the supervisor's final answer. `content_delta` events
     stream every agent's text as it is written, sub-agents' included.
 
+    A run that ends without an answer keeps the last partial answer instead
+    of "". Under the supervisor strategy that is the supervisor's own last
+    text, for a failed run and for a completed one whose final step wrote
+    nothing; a sub-agent's text is never used. Under the other strategies it
+    is the partial text of the agent whose stream broke, for a failed run
+    only. A failed run still reports `status: "failed"` and its `error`, and
+    is not replayed as history. An answer a PreResponse hook edited or
+    blocked, or one withheld for holding tool-call markup, stays as the
+    engine returned it.
+
     `citations_enabled` (optional boolean, default false; any caller): the run
     collects citations as an agent run with citations does. Each sub-agent is
     told to cite what it uses and the supervisor to keep their markers. Every
@@ -1269,6 +1419,7 @@ def run_orchestration_stream(orch_id: str):
         content_buffer = ""
         delta_count = 0
         events_for_db: list[dict] = []
+        partial_answer = _PartialAnswer()
         started_at_monotonic = time.monotonic()
 
         try:
@@ -1527,6 +1678,7 @@ def run_orchestration_stream(orch_id: str):
                     break
 
                 event_type = event.get("type")
+                partial_answer.feed(event)
 
                 # β: capture content_delta into the buffer
                 if event_type == "content_delta":
@@ -1586,10 +1738,21 @@ def run_orchestration_stream(orch_id: str):
                         "live clients saw it before the correction.",
                         run_id,
                     )
-                if final_content is None:
-                    # As for an empty answer: the terminal chunk and the
-                    # stored run carry "".
-                    final_content = ""
+                if not final_content:
+                    # No answer: the run failed, or its final step wrote
+                    # nothing. The terminal chunk and the stored run carry the
+                    # last partial answer rather than "", which would wipe
+                    # text the user was reading; see _PartialAnswer. Never
+                    # when a PreResponse hook edited or blocked the answer or
+                    # agentic withheld it: then no answer is the answer.
+                    answer_removed = _preresponse_edited(events_for_db) or (
+                        _final_answer_withheld(events_for_db)
+                    )
+                    final_content = (
+                        ""
+                        if answer_removed
+                        else partial_answer.text(failed=not output.status.is_success())
+                    )
 
             # M7 observability log — one line per terminal-of-run
             duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
