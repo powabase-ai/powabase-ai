@@ -173,9 +173,16 @@ jobs:
       # agent without tools shows and stores for an answer agentic's answer
       # rule cleans: as written before the agentic release that applies the
       # rule in Agent.stream(), cleaned from it on.
-      # tests/route/test_orchestration_answer.py runs the real engine with a
+      # tests/route/test_orchestration_answer.py runs the real engines with a
       # scripted model and pins that an orchestration's answer is its
-      # supervisor's final answer, not every agent's streamed text.
+      # supervisor's final answer (or the last agent's, or the merged one),
+      # not every agent's streamed text, and that a run ending without an
+      # answer keeps the supervisor's last text rather than "".
+      # tests/route/test_orchestration_streaming.py runs whole: besides the
+      # classes named above it pins that the terminal chunk, complete.content
+      # and the stored run are the output content, and that an answer a
+      # PreResponse hook redacted stays redacted. It sets its own provider
+      # key, so it needs none in the job's environment.
       # tests/route/test_orchestration_session_routes.py pins that one
       # orchestration session is read and deleted only by its owner (or the
       # service role), and that a delete takes the delegated runs with it.
@@ -201,7 +208,6 @@ jobs:
             tests/test_agent_sql_store.py \
             tests/test_page_visuals_store.py \
             "tests/route/test_agent_streaming.py::TestToolsActAsTheCaller" \
-            "tests/route/test_orchestration_streaming.py::TestSubAgentToolsActAsTheCaller" \
             "tests/route/test_agent_streaming.py::TestPausedRunsAreRegisteredUnderTheCaller" \
             "tests/route/test_agent_streaming.py::TestPreloadKbsCannotSetTheReservedKey" \
             tests/route/test_run_session_bind.py \
@@ -218,8 +224,7 @@ jobs:
             tests/test_ai_provider_keys_routes.py \
             tests/route/test_agent_settings_routes.py \
             "tests/route/test_agent_streaming.py::TestWithheldStreamedAnswer" \
-            "tests/route/test_orchestration_streaming.py::TestWithheldStreamedAnswer" \
-            "tests/route/test_orchestration_streaming.py::TestProviderKeyMissingOnTheStream" \
+            tests/route/test_orchestration_streaming.py \
             "tests/route/test_agent_streaming.py::TestToolLessStreamedAnswerIsCleaned" \
             tests/route/test_orchestration_answer.py \
             tests/route/test_orchestration_session_routes.py \
