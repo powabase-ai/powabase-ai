@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.22.0](https://github.com/powabase-ai/powabase-ai/compare/v0.21.0...v0.22.0) (2026-12-13)
+
+
+### Features
+
+* citations in orchestration runs ([#153](https://github.com/powabase-ai/powabase-ai/issues/153)) ([8df709e](https://github.com/powabase-ai/powabase-ai/commit/8df709ebe2cd9c10cd7c929fbc69fc9959b8898b))
+* get and delete one orchestration session ([#151](https://github.com/powabase-ai/powabase-ai/issues/151)) ([7b765eb](https://github.com/powabase-ai/powabase-ai/commit/7b765eb2f8da8828d29e1c7c6700ccb78025165e))
+* one knowledge base can serve several orchestration agents with different source filters ([#154](https://github.com/powabase-ai/powabase-ai/issues/154)) ([c2c6840](https://github.com/powabase-ai/powabase-ai/commit/c2c6840dc8bb9aff338f24cf615ad0473638c692))
+* tool entities give an orchestration's supervisor its own tools ([#152](https://github.com/powabase-ai/powabase-ai/issues/152)) ([f487972](https://github.com/powabase-ai/powabase-ai/commit/f487972822ffe0c85d3b6be3c83dbc60cb864a0b))
+
+
+### Bug Fixes
+
+* an orchestration's answer is its supervisor's final answer ([#150](https://github.com/powabase-ai/powabase-ai/issues/150)) ([68e6cf5](https://github.com/powabase-ai/powabase-ai/commit/68e6cf554e47e19c00312f18bcbdc4d17c26ff31))
+
 ## [0.21.0](https://github.com/powabase-ai/powabase-ai/compare/v0.20.0...v0.21.0) (2026-12-08)
 
 
