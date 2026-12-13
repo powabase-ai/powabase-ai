@@ -809,6 +809,104 @@ def list_orchestration_sessions(orch_id: str):
     return jsonify({"sessions": result, "total": len(result)})
 
 
+_SESSION_NOT_FOUND = {"error": "Session not found"}
+
+
+def _caller_session_of(orch_id: str, session_id: str):
+    """``(session, None)`` for the caller's session ``session_id`` of
+    orchestration ``orch_id``, else ``(None, error response)``.
+
+    "Not found", "another user's" and "another orchestration's" all answer 404
+    with the same body, so the routes using this cannot enumerate sessions. The
+    service role may use any session of the orchestration; an end user only
+    their own (an ownerless session belongs to no end user).
+    """
+    shape_error = session_id_error(session_id)
+    if shape_error:
+        return None, (jsonify({"error": shape_error}), 400)
+    try:
+        orch_uuid = _uuid.UUID(orch_id)
+    except ValueError:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    session = OrchestrationSessionModel.query.filter_by(session_id=session_id).first()
+    if session is None or session.orchestration_id is None:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    if _uuid.UUID(str(session.orchestration_id)) != orch_uuid:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    if not is_service_role_request():
+        caller = get_current_user_id()
+        if session.user_id is None or caller is None or str(session.user_id) != caller:
+            return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    return session, None
+
+
+@orchestrations_bp.route("/<orch_id>/sessions/<session_id>", methods=["GET"])
+@require_user_auth
+def get_orchestration_session(orch_id: str, session_id: str):
+    """One session of an orchestration: its owner, metadata, run count and
+    last activity, in the fields the session list uses."""
+    session, denial = _caller_session_of(orch_id, session_id)
+    if denial is not None:
+        return denial
+    stats = db.session.execute(
+        text(
+            f"""
+            SELECT count(*), max(coalesce(completed_at, started_at, created_at))
+            FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+            """
+        ),
+        {"id": str(session.id)},
+    ).fetchone()
+    return jsonify(
+        {
+            "session_id": session.session_id,
+            "orchestration_id": str(session.orchestration_id),
+            "user_id": str(session.user_id) if session.user_id else None,
+            "metadata": session.metadata_ or {},
+            "run_count": int(stats[0]),
+            "last_activity_at": stats[1].isoformat() if stats[1] else None,
+            "created_at": session.created_at.isoformat() if session.created_at else None,
+            "updated_at": session.updated_at.isoformat() if session.updated_at else None,
+        }
+    )
+
+
+@orchestrations_bp.route("/<orch_id>/sessions/<session_id>", methods=["DELETE"])
+@require_user_auth
+def delete_orchestration_session(orch_id: str, session_id: str):
+    """Delete a session of an orchestration, its runs, and its runs' delegated
+    agent runs. Answers 204.
+
+    The runs go with the session (``orchestration_runs.session_id`` is ON
+    DELETE CASCADE). Delegated agent runs reference their orchestration run
+    with ON DELETE SET NULL, so they are deleted here first; they would
+    otherwise outlive the conversation they were part of.
+
+    Runs in flight are not checked: a run still streaming when its session is
+    deleted fails to store its result.
+    """
+    session, denial = _caller_session_of(orch_id, session_id)
+    if denial is not None:
+        return denial
+    params = {"id": str(session.id)}
+    db.session.execute(
+        text(
+            f"""
+            DELETE FROM "{AI_SCHEMA}".agent_runs
+            WHERE parent_orchestration_run_id IN (
+                SELECT id FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+            )
+            """
+        ),
+        params,
+    )
+    db.session.execute(
+        text(f'DELETE FROM "{AI_SCHEMA}".orchestration_sessions WHERE id = :id'), params
+    )
+    db.session.commit()
+    return "", 204
+
+
 def _summary_from_events(events: list[dict]) -> str | None:
     """Reconstruct a reasoning summary from persisted terminal `reasoning`
     events (the route filters out reasoning_delta but keeps terminal
