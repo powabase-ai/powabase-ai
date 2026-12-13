@@ -1015,7 +1015,13 @@ def run_orchestration_stream(orch_id: str):
     it reach every sub-agent. The same knowledge base may appear in several
     entries only when every one of them carries `agent_ids` and no agent is
     named twice, e.g. to give each agent its own `source_ids` filter on one
-    knowledge base; any other repeat 400s. Combinable
+    knowledge base; any other repeat 400s. The 10-entry cap counts every
+    entry, so it also bounds how many differently filtered entries one
+    knowledge base can have in a run (fewer when the list names other
+    knowledge bases too). Runtime entries add or override, they never
+    restrict: a sub-agent that no entry names still searches every knowledge
+    base attached to it unfiltered, including one that entries filter for
+    other agents. Combinable
     with the context fields; combined with the preload `knowledge_bases`
     field, BOTH retrievals run (no dedup) and the run's `context_handler_id`
     still points at the preload one. `max_context_tokens` is honored only
