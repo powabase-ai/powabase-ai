@@ -129,6 +129,16 @@ END_USER_ROUTES = {
     ),
     (
         "GET",
+        "/api/orchestrations/<orch_id>/sessions/<session_id>",
+        "orchestrations.get_orchestration_session",
+    ),
+    (
+        "DELETE",
+        "/api/orchestrations/<orch_id>/sessions/<session_id>",
+        "orchestrations.delete_orchestration_session",
+    ),
+    (
+        "GET",
         "/api/orchestrations/<orch_id>/sessions/<session_id>/messages",
         "orchestrations.get_orchestration_session_messages",
     ),

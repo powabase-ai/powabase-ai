@@ -253,3 +253,115 @@ class TestKbChunkUnits:
         registry = CitationRegistry()
         assert seed_registry_from_retrieved_context(registry, None) == []
         assert len(registry) == 0
+
+
+class TestEmitter:
+    """Units registered under a sub-agent's tools name that agent and its
+    execution; an agent run's units keep the shape they had."""
+
+    def _tool(self, registry):
+        def handler(arguments, context):
+            registry.register(_unit(title=arguments["title"]))
+            return "ok"
+
+        return BuiltinTool(name="lookup", description="d", input_schema={}, handler=handler)
+
+    def test_units_outside_an_orchestration_carry_no_emitter(self):
+        events: list[dict] = []
+        registry = CitationRegistry(on_register=events.append)
+
+        registry.register(_unit(title="a"))
+
+        assert set(registry.citation_map()["1"]) == set(build_citation_map_keys())
+        assert "agent_id" not in events[0]
+
+    def test_a_sub_agents_tool_names_it_on_its_units(self):
+        from agentic_project_service.services.citation_registry import (
+            citation_emitter_var,
+            emitting_as,
+        )
+
+        events: list[dict] = []
+        registry = CitationRegistry(on_register=events.append)
+        alpha = {"lookup": self._tool(registry)}
+        beta = {"lookup": self._tool(registry)}
+        emitting_as(alpha, agent_id="agent-a", agent_name="Alpha")
+        emitting_as(beta, agent_id="agent-b", agent_name="Beta")
+
+        alpha["lookup"].execute({"title": "one"}, ExecutionContext(execution_id="exec-a"))
+        beta["lookup"].execute({"title": "two"}, ExecutionContext(execution_id="exec-b"))
+        alpha["lookup"].execute({"title": "three"}, None)
+
+        named = [
+            (u["title"], u["agent_id"], u["agent_name"], u["execution_id"])
+            for u in registry.citation_map().values()
+        ]
+        assert named == [
+            ("one", "agent-a", "Alpha", "exec-a"),
+            ("two", "agent-b", "Beta", "exec-b"),
+            ("three", "agent-a", "Alpha", None),
+        ]
+        assert [(e["key"], e["agent_name"], e["execution_id"]) for e in events] == [
+            (1, "Alpha", "exec-a"),
+            (2, "Beta", "exec-b"),
+            (3, "Alpha", None),
+        ]
+        # Bound for the call only.
+        assert citation_emitter_var.get() is None
+
+    def test_the_emitter_is_unbound_when_the_tool_raises(self):
+        from agentic_project_service.services.citation_registry import (
+            citation_emitter_var,
+            emitting_as,
+        )
+
+        def handler(arguments, context):
+            raise RuntimeError("the tool failed")
+
+        tools = {
+            "lookup": BuiltinTool(name="lookup", description="d", input_schema={}, handler=handler)
+        }
+        emitting_as(tools, agent_id="agent-a", agent_name="Alpha")
+
+        with pytest.raises(RuntimeError):
+            tools["lookup"].execute({}, None)
+
+        assert citation_emitter_var.get() is None
+
+    def test_a_page_shown_by_two_agents_names_the_first(self):
+        from agentic_project_service.services.citation_registry import emitting_as
+
+        registry = CitationRegistry()
+        page = CitationUnit(kind="kb_chunk", source_id="src-1", meta={"page": 4})
+
+        def handler(arguments, context):
+            return str(registry.register_page(page))
+
+        def tools():
+            return {"s": BuiltinTool(name="s", description="d", input_schema={}, handler=handler)}
+
+        alpha, beta = tools(), tools()
+        emitting_as(alpha, agent_id="agent-a", agent_name="Alpha")
+        emitting_as(beta, agent_id="agent-b", agent_name="Beta")
+
+        assert alpha["s"].execute({}, None) == "1"
+        assert beta["s"].execute({}, None) == "1"
+        assert registry.citation_map()["1"]["agent_name"] == "Alpha"
+
+
+def build_citation_map_keys() -> set[str]:
+    """The keys of a unit in an agent run's citation map."""
+    return {
+        "key",
+        "kind",
+        "tool_name",
+        "call_id",
+        "title",
+        "url",
+        "item_id",
+        "source_id",
+        "source_name",
+        "knowledge_base_id",
+        "text_excerpt",
+        "meta",
+    }

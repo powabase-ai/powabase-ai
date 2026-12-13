@@ -42,9 +42,16 @@ from ..models.tenant import (
     OrchestrationModel,
     OrchestrationRunModel,
     OrchestrationSessionModel,
+    Tool as ToolModel,
 )
 from ..services import billing_port as billing
 from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
+from ..services.citation_registry import (
+    CitationRegistry,
+    citation_registry_var,
+    track_tool_call_id,
+)
+from ..services.citations import parse_citations_from_response, persist_orchestration_citations
 from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
@@ -56,8 +63,10 @@ from ..services.run_context import (
 from ..services.session import (
     SessionNotAccessible,
     _load_tool_calls_for_runs,
+    fetch_citations_for_runs,
     persist_agent_run,
     session_id_error,
+    strip_citation_markers,
 )
 from ..services.tool_caller import ToolCaller
 from ._runtime_kb import validate_runtime_knowledge_bases
@@ -84,6 +93,11 @@ _ORCHESTRATION_RUN_ESTIMATED_COST = 20_000
 orchestrations_bp = Blueprint("orchestrations", __name__, url_prefix="/api/orchestrations")
 
 
+# The keys naming the sub-agent that showed a citation unit; every unit of an
+# orchestration run carries them, null when not recorded.
+_NO_EMITTER = {"agent_id": None, "agent_name": None, "execution_id": None}
+
+
 def _final_answer_withheld(events) -> bool:
     """True if agentic withheld the final answer of an agent in the run (it
     held tool-call markup, a tool call the model wrote as text; see
@@ -103,6 +117,68 @@ def _preresponse_edited(events) -> bool:
         ):
             return True
     return False
+
+
+class _PartialAnswer:
+    """What a streamed run falls back to when it ends without an answer.
+
+    A run that fails, or whose supervisor's final step writes nothing, has no
+    output content. Storing and sending "" would wipe text the user was
+    reading, so the answer falls back to the last partial answer:
+
+    * supervisor strategy: the text the supervisor itself last wrote, i.e.
+      the content deltas of its most recent step that wrote any, or the
+      partial text agentic preserved (its ``chunk`` event) when that step's
+      stream broke. A sub-agent's text is never used. An event is the
+      supervisor's own when it carries ``depth`` 0 or, from an engine that
+      does not stamp its events, when it arrives outside a
+      ``delegation_started`` .. ``delegation_completed`` pair;
+    * other strategies have no supervisor, and their agents' deltas can
+      interleave: the partial text agentic preserved for the last agent
+      whose stream broke (the last ``chunk`` event), on a failed run only.
+    """
+
+    def __init__(self):
+        # Set by the engine's own ``orchestration_started`` event.
+        self._supervised = False
+        self._open_delegations = 0
+        self._step = ""  # the supervisor's text in the step being streamed
+        self._earlier = ""  # its text in the latest earlier step that wrote any
+
+    def feed(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "orchestration_started":
+            self._supervised = event.get("strategy") == "supervisor"
+            return
+        if not self._supervised:
+            if kind == "chunk" and event.get("content"):
+                self._step = event["content"]
+            return
+        if kind == "delegation_started":
+            self._open_delegations += 1
+            return
+        if kind == "delegation_completed":
+            self._open_delegations = max(0, self._open_delegations - 1)
+            return
+        depth = event.get("depth")
+        if (depth if isinstance(depth, int) else self._open_delegations) > 0:
+            return
+        if kind == "step_started":
+            if self._step.strip():
+                self._earlier = self._step
+            self._step = ""
+        elif kind == "content_delta":
+            self._step += event.get("delta") or ""
+        elif kind == "chunk" and event.get("content"):
+            # agentic's own cleaned copy of the broken step's text.
+            self._step = event["content"]
+
+    def text(self, *, failed: bool) -> str:
+        if not self._supervised and not failed:
+            return ""
+        from agentic.llm import clean_final_answer
+
+        return clean_final_answer(self._step if self._step.strip() else self._earlier) or ""
 
 
 def _load_sub_agent_models(orch_id: str) -> list[str]:
@@ -176,6 +252,36 @@ def _end_user_may_run_in_session(session_id: str, orch_id: str, user_id: str | N
         return _uuid.UUID(str(session.orchestration_id)) == _uuid.UUID(orch_id)
     except ValueError:
         return False
+
+
+def _tool_entity_error(orch: OrchestrationModel, entity_ref_id) -> str | None:
+    """Why ``entity_ref_id`` cannot be a tool entity of ``orch``, or None.
+
+    A tool entity is a tool the supervisor calls itself; the sequential and
+    parallel strategies have no supervisor and would ignore it.
+    """
+    if orch.strategy != "supervisor":
+        return "tool entities are only supported for supervisor-strategy orchestrations"
+    try:
+        tool_id = _uuid.UUID(str(entity_ref_id))
+    except ValueError:
+        return "entity_ref_id must be the id of a tool"
+    tool = db.session.get(ToolModel, tool_id)
+    if tool is None:
+        return "entity_ref_id must be the id of a tool"
+    # Early feedback only: build_orchestration applies the same rule on every
+    # run, since a tool can be renamed after it was attached.
+    from ..services.orchestration import supervisor_tool_name_error
+
+    attached = OrchestrationEntityModel.query.filter_by(
+        orchestration_id=orch.id, entity_type="tool"
+    ).all()
+    taken = {
+        row.name
+        for row in (db.session.get(ToolModel, e.entity_ref_id) for e in attached)
+        if row is not None
+    }
+    return supervisor_tool_name_error(tool.name, taken)
 
 
 def _require_uuid(value: str, label: str = "id"):
@@ -388,6 +494,32 @@ def update_orchestration(orch_id):
             ),
             400,
         )
+    if (
+        "strategy" in data
+        and orch.strategy == "supervisor"
+        and data.get("strategy") != orch.strategy
+        and OrchestrationEntityModel.query.filter_by(
+            orchestration_id=orch_id, entity_type="tool"
+        ).first()
+        is not None
+    ):
+        # Only the supervisor calls tool entities; another strategy would
+        # silently drop them. Only a change away from supervisor is refused:
+        # an orchestration of another strategy can hold tool entities stored
+        # before they were checked, and a PUT resending its unchanged
+        # strategy changes nothing. An entity whose tool was deleted counts
+        # too, though a run skips it; the message says to remove those as well.
+        return (
+            jsonify(
+                {
+                    "error": "cannot change strategy away from supervisor while tool entities "
+                    "are configured; remove them first (DELETE "
+                    "/api/orchestrations/<id>/entities/<entity_id>), including any whose "
+                    "tool no longer exists"
+                }
+            ),
+            400,
+        )
     for field in ["name", "description", "strategy", "orchestrator_config", "settings"]:
         if field in data:
             setattr(orch, field, data[field])
@@ -426,6 +558,21 @@ def delete_orchestration(orch_id):
 @orchestrations_bp.route("/<orch_id>/entities", methods=["POST"])
 @require_service_role
 def add_entity(orch_id):
+    """Add an entity to an orchestration.
+
+    Body: ``{entity_type, entity_ref_id, role_description?, config?,
+    position?}``. ``entity_type`` ``"agent"`` names an agent the
+    orchestration runs or delegates to; ``"tool"`` names a tool (``ai.tools``)
+    the supervisor calls itself, on a supervisor-strategy orchestration only.
+
+    For a tool entity, ``role_description`` says when the supervisor should
+    use the tool: it is added, after a blank line, to the tool's own
+    description in what the supervisor's model reads. ``config`` is stored
+    but has no effect. The tool's name must not start with ``delegate_to_``
+    or equal the name of a tool this orchestration already has (400); a tool
+    renamed into either case later is left out of runs, with a warning in the
+    log, until it is renamed back.
+    """
     orch = db.session.get(OrchestrationModel, orch_id)
     if not orch:
         return jsonify({"error": "Orchestration not found"}), 404
@@ -435,6 +582,10 @@ def add_entity(orch_id):
     entity_ref_id = data.get("entity_ref_id")
     if not entity_type or not entity_ref_id:
         return jsonify({"error": "entity_type and entity_ref_id are required"}), 400
+    if entity_type == "tool":
+        tool_error = _tool_entity_error(orch, entity_ref_id)
+        if tool_error:
+            return jsonify({"error": tool_error}), 400
 
     entity = OrchestrationEntityModel(
         orchestration_id=orch_id,
@@ -809,6 +960,152 @@ def list_orchestration_sessions(orch_id: str):
     return jsonify({"sessions": result, "total": len(result)})
 
 
+_SESSION_NOT_FOUND = {"error": "Session not found"}
+
+
+def _caller_session_of(orch_id: str, session_id: str):
+    """``(session, None)`` for the caller's session ``session_id`` of
+    orchestration ``orch_id``, else ``(None, error response)``.
+
+    "Not found", "another user's" and "another orchestration's" all answer 404
+    with the same body, so the routes using this cannot enumerate sessions. The
+    service role may use any session of the orchestration; an end user only
+    their own (an ownerless session belongs to no end user).
+
+    Deleting an orchestration keeps its sessions and clears their
+    ``orchestration_id`` (ON DELETE SET NULL), so such a session belongs to no
+    ``orch_id`` any more. The service role may still use it, under any
+    ``orch_id`` that is a uuid: it could otherwise never be read or deleted.
+    An end user gets the 404.
+    """
+    shape_error = session_id_error(session_id)
+    if shape_error:
+        return None, (jsonify({"error": shape_error}), 400)
+    try:
+        orch_uuid = _uuid.UUID(orch_id)
+    except ValueError:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    session = OrchestrationSessionModel.query.filter_by(session_id=session_id).first()
+    if session is None:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    if session.orchestration_id is None:
+        if not is_service_role_request():
+            return None, (jsonify(_SESSION_NOT_FOUND), 404)
+        return session, None
+    if _uuid.UUID(str(session.orchestration_id)) != orch_uuid:
+        return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    if not is_service_role_request():
+        caller = get_current_user_id()
+        if session.user_id is None or caller is None or str(session.user_id) != caller:
+            return None, (jsonify(_SESSION_NOT_FOUND), 404)
+    return session, None
+
+
+@orchestrations_bp.route("/<orch_id>/sessions/<session_id>", methods=["GET"])
+@require_user_auth
+def get_orchestration_session(orch_id: str, session_id: str):
+    """One session of an orchestration.
+
+    Answers ``{session_id, orchestration_id, user_id, metadata, run_count,
+    last_activity_at, created_at, updated_at}``. ``session_id``, ``metadata``,
+    ``run_count``, ``last_activity_at`` and ``created_at`` are the session
+    list's fields with the list's values: ``last_activity_at`` is taken, as
+    there, from the run created last (its ``completed_at``, else
+    ``started_at``, else ``created_at``). The list's ``first_message`` is not
+    returned; ``orchestration_id``, ``user_id`` and ``updated_at`` are only
+    returned here. ``orchestration_id`` is null for a session whose
+    orchestration was deleted, which only the service role can read.
+    """
+    session, denial = _caller_session_of(orch_id, session_id)
+    if denial is not None:
+        return denial
+    stats = db.session.execute(
+        text(
+            f"""
+            SELECT
+                (SELECT count(*) FROM "{AI_SCHEMA}".orchestration_runs
+                 WHERE session_id = :id),
+                (SELECT coalesce(completed_at, started_at, created_at)
+                 FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+                 ORDER BY coalesce(created_at, started_at) DESC NULLS LAST LIMIT 1)
+            """
+        ),
+        {"id": str(session.id)},
+    ).fetchone()
+    return jsonify(
+        {
+            "session_id": session.session_id,
+            "orchestration_id": (
+                str(session.orchestration_id) if session.orchestration_id else None
+            ),
+            "user_id": str(session.user_id) if session.user_id else None,
+            "metadata": session.metadata_ or {},
+            "run_count": int(stats[0]),
+            "last_activity_at": stats[1].isoformat() if stats[1] else None,
+            "created_at": session.created_at.isoformat() if session.created_at else None,
+            "updated_at": session.updated_at.isoformat() if session.updated_at else None,
+        }
+    )
+
+
+@orchestrations_bp.route("/<orch_id>/sessions/<session_id>", methods=["DELETE"])
+@require_user_auth
+def delete_orchestration_session(orch_id: str, session_id: str):
+    """Delete a session of an orchestration, its runs, and its runs' delegated
+    agent runs. Answers 204.
+
+    The runs go with the session (``orchestration_runs.session_id`` is ON
+    DELETE CASCADE). Delegated agent runs reference their orchestration run
+    with ON DELETE SET NULL, so they are deleted here first; they would
+    otherwise outlive the conversation they were part of.
+
+    The session and its runs are locked first. Storing a delegated agent run
+    takes a key-share lock on its orchestration run (the foreign-key check of
+    the insert), and starting a run takes one on the session. So an insert
+    already in flight makes these locks wait until it commits, and the
+    deletes below see its row; an insert that starts later waits for the
+    delete and then fails its check, the row it points at being gone.
+    Without the locks, a delegated run committed between the two deletes
+    would be left with its link set to NULL, where no route finds it.
+
+    Runs in flight are not checked: a run still streaming when its session is
+    deleted fails to store its result.
+
+    The service role may also delete a session whose orchestration was
+    deleted (see ``_caller_session_of``).
+    """
+    session, denial = _caller_session_of(orch_id, session_id)
+    if denial is not None:
+        return denial
+    params = {"id": str(session.id)}
+    db.session.execute(
+        text(f'SELECT id FROM "{AI_SCHEMA}".orchestration_sessions WHERE id = :id FOR UPDATE'),
+        params,
+    )
+    db.session.execute(
+        text(
+            f'SELECT id FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id FOR UPDATE'
+        ),
+        params,
+    )
+    db.session.execute(
+        text(
+            f"""
+            DELETE FROM "{AI_SCHEMA}".agent_runs
+            WHERE parent_orchestration_run_id IN (
+                SELECT id FROM "{AI_SCHEMA}".orchestration_runs WHERE session_id = :id
+            )
+            """
+        ),
+        params,
+    )
+    db.session.execute(
+        text(f'DELETE FROM "{AI_SCHEMA}".orchestration_sessions WHERE id = :id'), params
+    )
+    db.session.commit()
+    return "", 204
+
+
 def _summary_from_events(events: list[dict]) -> str | None:
     """Reconstruct a reasoning summary from persisted terminal `reasoning`
     events (the route filters out reasoning_delta but keeps terminal
@@ -842,6 +1139,11 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
       - ``events`` (list) — raw events for buildReasoningSteps replay
     The legacy top-level ``events`` field is preserved for back-compat with
     older FE builds; new FE code reads per-message events instead.
+
+    An assistant message whose run cited units carries them as ``citations``
+    (the units its markers name, in the shape of ``complete.citations``), as
+    an agent session's messages do; the key is absent when the run cited
+    nothing.
     """
     denial = _verify_orchestration_session_access(session_id)
     if denial is not None:
@@ -879,6 +1181,18 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
     child_runs_by_orch: dict[str, list[str]] = {}
     for ar in child_agent_runs:
         child_runs_by_orch.setdefault(str(ar.parent_orchestration_run_id), []).append(str(ar.id))
+
+    # The units each run's answer cites, so a reloaded session can resolve its
+    # markers without one request per run. One query for the whole session;
+    # the messages are still returned if it fails.
+    try:
+        citations_by_run = fetch_citations_for_runs(
+            db.session, orch_run_uuids, owner_column="orchestration_run_id"
+        )
+    except Exception:
+        logger.warning("Could not load citations for session %s", session_id, exc_info=True)
+        db.session.rollback()
+        citations_by_run = {}
 
     messages = []
     all_events = []
@@ -941,6 +1255,9 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
                 assistant_msg["events"] = run_events
             if run_tool_calls:
                 assistant_msg["tool_calls"] = run_tool_calls
+            run_citations = citations_by_run.get(str(run.id))
+            if run_citations:
+                assistant_msg["citations"] = run_citations
             messages.append(assistant_msg)
 
         if run_events:
@@ -1003,9 +1320,9 @@ def run_orchestration_stream(orch_id: str):
     text, as page images, or as page images only for pages classified as
     needing them (unclassified pages are images) for this run, overriding
     its stored `retrieval_config`,
-    `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
-    always ignored here: an orchestration run has no citation registry, so its
-    hits are cited by item) — and the request 400s
+    `citation_granularity` `"item"` or `"page"`, as on agent runs; it takes
+    effect when the run collects citations, see `citations_enabled`) — and the
+    request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. An
@@ -1035,11 +1352,56 @@ def run_orchestration_stream(orch_id: str):
     configured on the orchestration's agents. An end user may continue only
     their own session of this orchestration; any other existing `session_id`
     answers 404.
+
+    The run's answer (`complete.content`, the terminal `chunk`, the stored run
+    and the history later turns replay) is the orchestration's output: for the
+    supervisor strategy, the supervisor's final answer. `content_delta` events
+    stream every agent's text as it is written, sub-agents' included.
+
+    A run that ends without an answer keeps the last partial answer instead
+    of "". Under the supervisor strategy that is the supervisor's own last
+    text, for a failed run and for a completed one whose final step wrote
+    nothing; a sub-agent's text is never used. Under the other strategies it
+    is the partial text of the agent whose stream broke, for a failed run
+    only. A failed run still reports `status: "failed"` and its `error`, and
+    is not replayed as history. An answer a PreResponse hook edited or
+    blocked, or one withheld for holding tool-call markup, stays as the
+    engine returned it.
+
+    `citations_enabled` (optional boolean, default false; any caller): the run
+    collects citations as an agent run with citations does. Each sub-agent is
+    told to cite what it uses. Every unit a sub-agent's tools show gets one
+    run-wide key (`citation_registered` events); the answer's markers flag the
+    units it cites, markers naming no unit are removed (from the terminal
+    `chunk` too), and `complete` carries the cited units as `citations`. All
+    units are stored with the run; GET /runs/<run_id> returns them as
+    `citation_units` and the session's messages carry each answer's cited
+    units as `citations`, in the agent run's shape plus `agent_id`,
+    `agent_name` and `execution_id`: the sub-agent whose tool call showed the
+    unit and that agent's execution (the `child_execution_id` of its
+    `delegation_started` event and the `run_id` of its entry in
+    `child_runs`). `call_id` is unique only within one execution. A page unit
+    (page citation granularity) shown by several sub-agents names the first.
+
+    How markers reach the answer depends on the strategy. Supervisor: the
+    supervisor is told to keep the markers of the answers it uses, exactly as
+    written. Sequential: the answer is the last agent's own. Parallel with two
+    or more agents: the answer is written by the engine's merging agent, whose
+    prompt is fixed and carries no such instruction, so it may drop markers.
+    Under every strategy a marker counts only if a sub-agent's answer carried
+    it: one the supervisor or the merging agent invents or renumbers to a key
+    no sub-agent used is removed. A marker renumbered to a key another
+    sub-agent did use cannot be told from a kept one. Later turns replay
+    earlier answers without their markers, since every run numbers its units
+    from 1.
     """
     data = request.get_json()
     message = data.get("message")
     if not message:
         return jsonify({"error": "message is required"}), 400
+    citations_enabled = data.get("citations_enabled", False)
+    if not isinstance(citations_enabled, bool):
+        return jsonify({"error": "citations_enabled must be a boolean"}), 400
 
     session_id = data.get("session_id")
     shape_error = session_id_error(session_id)
@@ -1101,16 +1463,16 @@ def run_orchestration_stream(orch_id: str):
         event_queue = queue.Queue()
 
         # Streaming flag + content buffer + delta counter — initialized once at
-        # request entry (issue #106 / Task 13). The buffer accumulates
-        # ``content_delta`` payloads across all step iterations and feeds three
-        # downstream uses: the terminal SSE ``chunk`` event, the ``complete``
-        # event's ``content`` field, and the persisted ``run.content`` column.
-        # ``events_for_db`` is declared here too so the outer failure handler
-        # can pass it to ``update_orchestration_run`` (M2 v3).
+        # request entry. The buffer accumulates every ``content_delta`` of the
+        # run, the supervisor's and its sub-agents', for the completion log
+        # line only: the run's answer is the orchestration's output content
+        # (see below). ``events_for_db`` is declared here too so the outer
+        # failure handler can pass it to ``update_orchestration_run``.
         streaming_enabled = os.getenv("AGENT_LLM_STREAMING_ENABLED", "true").lower() == "true"
         content_buffer = ""
         delta_count = 0
         events_for_db: list[dict] = []
+        partial_answer = _PartialAnswer()
         started_at_monotonic = time.monotonic()
 
         try:
@@ -1128,6 +1490,7 @@ def run_orchestration_stream(orch_id: str):
                 orch_id,
                 runtime_kb_configs=runtime_kb_configs or None,
                 caller=ToolCaller.from_request(),
+                citations_enabled=citations_enabled,
             )
 
             hooks = load_hooks_for_orchestration(orch_id)
@@ -1167,7 +1530,17 @@ def run_orchestration_stream(orch_id: str):
                                     }
                                 )
                     if prior_run.content:
-                        history.append({"role": "assistant", "content": prior_run.content})
+                        # Without its citation markers, as the agent route
+                        # replays history: every run numbers its units from 1,
+                        # so a marker of an earlier turn would name a
+                        # different unit of this one, and the supervisor is
+                        # told to keep markers as written.
+                        history.append(
+                            {
+                                "role": "assistant",
+                                "content": strip_citation_markers(prior_run.content),
+                            }
+                        )
 
             # Compute reasoning_requested for the orchestrator agent so the FE
             # ReasoningPill renders. Mirrors the agents-route precheck pattern
@@ -1210,7 +1583,17 @@ def run_orchestration_stream(orch_id: str):
             }
             yield f"data: {json.dumps(start_event)}\n\n"
 
+            # One citation registry per run, shared by every sub-agent, so
+            # each unit's key is unique in the run and a marker the
+            # supervisor keeps from a sub-agent's answer names one unit.
+            citation_registry = (
+                CitationRegistry(on_register=event_queue.put) if citations_enabled else None
+            )
+
             def on_event(e):
+                # Tool handlers read the call id they run under to key their
+                # citation units, as on the agent route.
+                track_tool_call_id(e)
                 event_queue.put(e)
 
             context = ExecutionContext(
@@ -1233,8 +1616,16 @@ def run_orchestration_stream(orch_id: str):
                 ExecutionStatus.CANCELLED: AgentRunStatus.FAILED,
             }
 
+            # Every sub-agent's answer, as the supervisor (or the next agent,
+            # or the merging agent) read it: the citation markers the run's
+            # answer may pass on are the ones these carry.
+            sub_agent_answers: list[str] = []
+
             def _persist_delegate_run(payload: dict) -> None:
                 from flask import has_app_context
+
+                if isinstance(payload.get("content"), str):
+                    sub_agent_answers.append(payload["content"])
 
                 from .agents import extract_reasoning_steps
 
@@ -1304,6 +1695,7 @@ def run_orchestration_stream(orch_id: str):
                 # idempotency keys instead of falling back to uuid4. Spec
                 # line 132: retry must collide on UNIQUE(org_id, idem_key).
                 _orch_run_id_token = set_run_id(run_id)
+                _citation_registry_token = citation_registry_var.set(citation_registry)
                 try:
                     with billing.llm_call_scope():
                         output = orchestration.run(
@@ -1317,6 +1709,7 @@ def run_orchestration_stream(orch_id: str):
                 except Exception as e:
                     error_holder.append(e)
                 finally:
+                    citation_registry_var.reset(_citation_registry_token)
                     reset_run_id(_orch_run_id_token)
                     event_queue.put(None)  # sentinel to signal completion
                     worker_let_go()
@@ -1356,6 +1749,7 @@ def run_orchestration_stream(orch_id: str):
                     break
 
                 event_type = event.get("type")
+                partial_answer.feed(event)
 
                 # β: capture content_delta into the buffer
                 if event_type == "content_delta":
@@ -1367,6 +1761,13 @@ def run_orchestration_stream(orch_id: str):
                 # reasoning_delta: forwarded only, NOT persisted
                 if event_type == "reasoning_delta":
                     delta_count += 1
+                    yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
+                    continue
+
+                # citation_registered: forwarded only; every unit is stored at
+                # the end of the run. As on the agent route, concurrent tool
+                # calls interleave these, and they carry no seq/ts.
+                if event_type == "citation_registered":
                     yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
                     continue
 
@@ -1385,37 +1786,44 @@ def run_orchestration_stream(orch_id: str):
 
             output = result_holder[0]
 
-            # β: terminal chunk + complete + persist all use the same
-            # final_content to keep live SSE, post-complete refetch, and
-            # reload-from-DB consistent (B1 fix). EXCEPTION: when a PreResponse
-            # hook edited/blocked the answer, the streamed buffer holds the
-            # pre-edit text, so the terminal artifacts intentionally diverge to
-            # the vetted output.content below (stream-then-correct).
-            final_content = content_buffer if streaming_enabled else output.content
-            if (
-                streaming_enabled
-                and output.content is not None
-                and _preresponse_edited(events_for_db)
-            ):
-                # Live clients already received the pre-edit tokens; only the
-                # persisted row + terminal complete/chunk carry the correction.
-                logger.warning(
-                    "PreResponse hook edited a STREAMED orchestration answer "
-                    "(run=%s); live clients saw pre-hook content before the "
-                    "correction.",
-                    run_id,
-                )
-                final_content = output.content
-            if streaming_enabled and _final_answer_withheld(events_for_db):
-                # Live clients already received the withheld tokens; the
-                # terminal chunk and the persisted row carry no answer, as
-                # for an empty one.
-                logger.warning(
-                    "agentic withheld a STREAMED orchestration answer (run=%s); "
-                    "live clients saw it before the correction.",
-                    run_id,
-                )
-                final_content = output.content or ""
+            # The run's answer is the orchestration's output content: for the
+            # supervisor strategy, the supervisor's final answer (its last
+            # step), already cleaned by agentic's final-answer rule and edited
+            # by any PreResponse hook. The stream also carried every
+            # sub-agent's deltas and the supervisor's prose of steps that
+            # ended in a delegation; none of that is the answer. The terminal
+            # chunk corrects a client that joined every delta, and the stored
+            # run, which later turns replay as history, holds the answer alone.
+            final_content = output.content
+            if streaming_enabled:
+                if output.content is not None and _preresponse_edited(events_for_db):
+                    logger.warning(
+                        "PreResponse hook edited a STREAMED orchestration answer "
+                        "(run=%s); live clients saw pre-hook content before the "
+                        "correction.",
+                        run_id,
+                    )
+                if _final_answer_withheld(events_for_db):
+                    logger.warning(
+                        "agentic withheld a STREAMED answer in orchestration run %s; "
+                        "live clients saw it before the correction.",
+                        run_id,
+                    )
+                if not final_content:
+                    # No answer: the run failed, or its final step wrote
+                    # nothing. The terminal chunk and the stored run carry the
+                    # last partial answer rather than "", which would wipe
+                    # text the user was reading; see _PartialAnswer. Never
+                    # when a PreResponse hook edited or blocked the answer or
+                    # agentic withheld it: then no answer is the answer.
+                    answer_removed = _preresponse_edited(events_for_db) or (
+                        _final_answer_withheld(events_for_db)
+                    )
+                    final_content = (
+                        ""
+                        if answer_removed
+                        else partial_answer.text(failed=not output.status.is_success())
+                    )
 
             # M7 observability log — one line per terminal-of-run
             duration_ms = int((time.monotonic() - started_at_monotonic) * 1000)
@@ -1427,6 +1835,37 @@ def run_orchestration_stream(orch_id: str):
                 len(content_buffer),
                 duration_ms,
             )
+
+            # Citations: every unit the run's sub-agents registered is stored;
+            # the answer's markers decide which are flagged cited, and markers
+            # naming no unit are removed from the answer. Done before the
+            # terminal chunk, so the chunk, `complete` and the stored run
+            # carry the same answer.
+            citations_for_run: list[dict] = []
+            citation_rows: list[dict] = []
+            if citation_registry is not None and len(citation_registry):
+                citation_map = citation_registry.citation_map()
+                # Only sub-agents see units. The supervisor, and the parallel
+                # strategy's merging agent, can only pass on a marker that a
+                # sub-agent's answer carried; one that none carried was
+                # invented or renumbered, and is removed like a marker naming
+                # no unit instead of being attributed to whatever unit has
+                # that key.
+                passed_on: set[str] = set()
+                for answer in sub_agent_answers:
+                    _, carried = parse_citations_from_response(answer, citation_map)
+                    passed_on.update(c["key"] for c in carried)
+                citable = {key: unit for key, unit in citation_map.items() if key in passed_on}
+                if final_content is not None:
+                    final_content, used = parse_citations_from_response(final_content, citable)
+                else:
+                    used = []
+                cited_keys = {c["key"] for c in used}
+                citation_rows = [
+                    {**_NO_EMITTER, **unit, "cited": unit["key"] in cited_keys}
+                    for unit in citation_map.values()
+                ]
+                citations_for_run = [row for row in citation_rows if row["cited"]]
 
             # Terminal chunk
             # `is not None`, not truthiness: a PreResponse hook may redact the
@@ -1456,6 +1895,15 @@ def run_orchestration_stream(orch_id: str):
                 model=supervisor_model,
             )
             db.session.commit()
+
+            if citation_rows:
+                # Citation storage must never fail a run that has completed.
+                try:
+                    persist_orchestration_citations(db.session, run_id, citation_rows)
+                    db.session.commit()
+                except Exception:
+                    logger.exception("Could not store citations for orchestration run %s", run_id)
+                    db.session.rollback()
 
             # Billing: post the orchestration_run dispatch fee only on
             # success — failed runs aren't charged. Delegated agent runs are
@@ -1492,6 +1940,8 @@ def run_orchestration_stream(orch_id: str):
                 # failures from a downstream LLM rejection).
                 "error": output.error if run_status == "failed" else None,
             }
+            if citations_for_run:
+                complete_event["citations"] = citations_for_run
             yield f"data: {json.dumps(complete_event)}\n\n"
 
         except GeneratorExit:
@@ -1590,6 +2040,17 @@ def get_orchestration_run(run_id: str):
     child_run_uuids = [str(cr.id) for cr in child_runs]
     tool_calls_by_run = _load_tool_calls_for_runs(db.session, child_run_uuids)
 
+    # Every citation unit the run registered, cited or not, in the shape of an
+    # agent run's citation_units. null (not []) when they could not be loaded.
+    try:
+        citation_units = fetch_citations_for_runs(
+            db.session, [str(run.id)], include_uncited=True, owner_column="orchestration_run_id"
+        ).get(str(run.id), [])
+    except Exception:
+        logger.warning("Could not load citation units for run %s", run_id, exc_info=True)
+        db.session.rollback()
+        citation_units = None
+
     return jsonify(
         {
             "run_id": run.run_id,
@@ -1602,6 +2063,7 @@ def get_orchestration_run(run_id: str):
             "error": run.error,
             "started_at": (run.started_at.isoformat() if run.started_at else None),
             "completed_at": (run.completed_at.isoformat() if run.completed_at else None),
+            "citation_units": citation_units,
             "child_runs": [
                 {
                     "run_id": cr.run_id,

@@ -18,8 +18,11 @@ from ..models.tenant import (
     OrchestrationModel,
     OrchestrationRunModel,
     OrchestrationSessionModel,
+    Tool,
 )
 from ..services.agent_settings import agent_parallel_tool_calls_kwargs
+from ..services.citation_registry import emitting_as
+from ..services.citations import build_citation_instruction
 from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
     resolve_api_key_or_raise_for_drop_using,
@@ -27,9 +30,37 @@ from ..services.ai_provider_keys_resolver import (
 from ..services.session import SessionNotAccessible, same_uuid
 from ..services.settings_registry import get_setting
 from ..services.tool_caller import ToolCaller
-from ..services.tool_registry import load_all_tools_for_agent
+from ..services.tool_registry import build_custom_tool, load_all_tools_for_agent
 
 logger = logging.getLogger(__name__)
+
+# Appended to the supervisor's instructions in a run that collects citations.
+# Its sub-agents' answers carry run-wide keys, so a marker the supervisor
+# keeps names the same unit in its own answer. Only the supervisor strategy
+# reads it: the sequential strategy needs none (its answer is the last
+# agent's own), and the parallel strategy's merging agent has a fixed prompt
+# the engine does not let a host extend, so it is not told to keep markers.
+SUPERVISOR_CITATION_INSTRUCTION = (
+    "The specialists' answers may carry citation markers such as [3]. When your "
+    "answer uses a statement that carries a marker, keep the marker next to it, "
+    "exactly as written. Do not renumber markers and do not add markers of your own."
+)
+
+
+def supervisor_tool_name_error(name: str, taken: set[str]) -> str | None:
+    """Why a tool named ``name`` cannot be one of a supervisor's own tools
+    next to those named in ``taken``, or None.
+
+    The engine keeps the supervisor's tools in one map by name, its
+    delegations (``delegate_to_<agent>``) included, and adds tool entities
+    last: a tool named like a delegation would silently replace it, and of
+    two tools with one name only the last would remain.
+    """
+    if name.startswith("delegate_to_"):
+        return "a supervisor tool's name must not start with 'delegate_to_'"
+    if name in taken:
+        return f"this orchestration already has a tool named {name!r}"
+    return None
 
 
 def _runtime_kbs_for_agent(configs: list[dict] | None, agent_id: str) -> list[dict] | None:
@@ -56,11 +87,25 @@ def build_orchestration(
     runtime_kb_configs: list[dict] | None = None,
     *,
     caller: ToolCaller,
+    citations_enabled: bool = False,
 ) -> tuple[OrchestrationModel, Orchestration]:
     """Build a core Orchestration object from DB models.
 
     ``caller`` is who the run acts for; sub-agents' data tools act as it.
     Required, so a new call site cannot leave the tools acting for nobody.
+
+    A ``tool`` entity is a tool the supervisor calls itself. One whose tool
+    no longer exists, is named ``delegate_to_*`` or shares its name with an
+    earlier tool entity is skipped with a warning (see
+    ``supervisor_tool_name_error``). Its ``role_description``, if any, is
+    added to the description the supervisor's model reads; its ``config`` is
+    not used.
+
+    ``citations_enabled``: each sub-agent is told to cite what it uses, as an
+    agent run with citations is, and the supervisor to keep their markers
+    (the parallel strategy's merging agent cannot be told; see
+    ``SUPERVISOR_CITATION_INSTRUCTION``). Each sub-agent's tools then also
+    name that agent on the citation units they register.
 
     Returns (orm_model, core_orchestration).
     """
@@ -106,6 +151,11 @@ def build_orchestration(
         )
         if resolved_key:
             orchestrator_config["api_key"] = resolved_key
+    if citations_enabled:
+        additional = orchestrator_config.get("additional_instructions") or ""
+        orchestrator_config["additional_instructions"] = (
+            f"{additional}\n\n{SUPERVISOR_CITATION_INSTRUCTION}".strip()
+        )
 
     orchestration = Orchestration(
         name=orch_row.name,
@@ -115,6 +165,7 @@ def build_orchestration(
         settings=settings,
     )
 
+    tool_names: set[str] = set()
     for entity in entities:
         if entity.entity_type == "agent":
             agent_row = db.session.get(AgentModel, entity.entity_ref_id)
@@ -125,9 +176,12 @@ def build_orchestration(
                     entity.id,
                 )
                 continue
+            system_prompt = agent_row.system_prompt or ""
+            if citations_enabled:
+                system_prompt = f"{system_prompt}\n\n{build_citation_instruction()}".strip()
             agent = Agent(
                 model=agent_row.model,
-                system_prompt=agent_row.system_prompt or "",
+                system_prompt=system_prompt,
                 name=agent_row.name,
                 api_key=resolve_api_key_or_raise_for_drop_using(
                     agent_row.model, provider_keys, dropped
@@ -144,6 +198,8 @@ def build_orchestration(
                 runtime_kb_configs=_runtime_kbs_for_agent(runtime_kb_configs, str(agent_row.id)),
                 caller=caller,
             )
+            if citations_enabled:
+                emitting_as(agent_tools, agent_id=str(agent_row.id), agent_name=agent_row.name)
 
             entity_config = entity.config or {}
             orchestration.add_entity(
@@ -159,6 +215,49 @@ def build_orchestration(
                 # dashboard breakdown under-counts, and the
                 # idx_agent_runs_agent_created index sits on NULLs.
                 agent_id=str(agent_row.id),
+            )
+        elif entity.entity_type == "tool":
+            # A tool the supervisor calls itself, next to its delegations.
+            tool_row = db.session.get(Tool, entity.entity_ref_id)
+            if not tool_row:
+                logger.warning(
+                    "Tool %s not found for entity %s",
+                    entity.entity_ref_id,
+                    entity.id,
+                )
+                continue
+            # Checked here and not only when the entity is added: the tool
+            # can be renamed afterwards, and rows can predate the route's
+            # check or be inserted directly. The first tool of a name (by
+            # position) is kept.
+            name_error = supervisor_tool_name_error(tool_row.name, tool_names)
+            if name_error:
+                logger.warning(
+                    "Tool entity %s (tool %s) of orchestration %s is skipped: %s",
+                    entity.id,
+                    entity.entity_ref_id,
+                    orch_id,
+                    name_error,
+                )
+                continue
+            tool_names.add(tool_row.name)
+            tool = build_custom_tool(
+                tool_row,
+                max_tool_output_length=get_setting("MAX_TOOL_OUTPUT_LENGTH"),
+                default_max_result_chars=get_setting("DEFAULT_MAX_RESULT_CHARS"),
+            )
+            # The engine shows the supervisor's model only the tool's own
+            # description. The entity's role_description says when this
+            # supervisor should use the tool, so it is added to it.
+            role = (entity.role_description or "").strip()
+            if role:
+                tool.description = f"{tool.description or ''}\n\n{role}".strip()
+            orchestration.add_entity(
+                entity_type="tool",
+                tool=tool,
+                role_description=entity.role_description,
+                config=entity.config or {},
+                position=entity.position or 0,
             )
 
     return orch_row, orchestration

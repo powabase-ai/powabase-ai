@@ -11,6 +11,11 @@ handlers read it when they are called. The agent loop runs concurrency-safe
 tools on a thread pool, submitting each through
 ``contextvars.copy_context().run``. That copy is shallow, so every worker sees
 the same registry object, and keys are assigned under the registry's lock.
+
+An orchestration run shares one registry between its sub-agents. Each
+sub-agent's tools run under ``citation_emitter_var`` (see ``emitting_as``),
+and a unit registered there records which agent and which execution showed
+it; in an agent run nothing sets the variable and units carry no emitter.
 """
 
 from __future__ import annotations
@@ -44,10 +49,35 @@ class CitationUnit:
     knowledge_base_id: str | None = None
     text_excerpt: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    # Who showed the unit, in an orchestration run: filled in by the registry
+    # from ``citation_emitter_var`` when the unit is registered.
+    emitter: CitationEmitter | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _KINDS:
             raise ValueError(f"unknown citation kind: {self.kind!r}")
+
+
+@dataclass(frozen=True)
+class CitationEmitter:
+    """The sub-agent whose tool call registered a unit.
+
+    ``execution_id`` is the id of that sub-agent's execution: the
+    ``child_execution_id`` of its ``delegation_started`` event and the
+    ``run_id`` of its stored agent run. ``call_id`` values are only unique
+    within one execution, so the pair places a unit in the run's trace.
+    """
+
+    agent_id: str | None
+    agent_name: str | None
+    execution_id: str | None
+
+    def as_fields(self) -> dict[str, str | None]:
+        return {
+            "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
+            "execution_id": self.execution_id,
+        }
 
 
 class CitationRegistry:
@@ -68,12 +98,14 @@ class CitationRegistry:
         The first unit registered for a (``source_id``, page) pair gets the
         next key; any later one for the same pair returns that key and is not
         stored, so a page shown again in the run (by another hit or another
-        search) keeps the key the model already saw.
+        search) keeps the key the model already saw. In an orchestration run
+        the page's unit therefore names the first sub-agent that showed it.
         """
         page = (unit.meta or {}).get("page")
         if not isinstance(page, int) or isinstance(page, bool):
             raise TypeError("a page unit needs an integer meta['page']")
         pair = (unit.source_id, page)
+        unit = _with_emitter(unit)
         with self._lock:
             existing = self._page_keys.get(pair)
             if existing is not None:
@@ -93,7 +125,7 @@ class CitationRegistry:
         order across calls, and they carry no ``seq``/``ts``. Consumers must
         index units by ``key``.
         """
-        batch = list(units)
+        batch = [_with_emitter(unit) for unit in units]
         with self._lock:
             first = len(self._units) + 1
             self._units.extend(batch)
@@ -116,6 +148,8 @@ class CitationRegistry:
             if (unit.meta or {}).get("citation_granularity") == "page":
                 # Every page of a document has the same title.
                 event["page"] = unit.meta.get("page")
+            if unit.emitter is not None:
+                event.update(unit.emitter.as_fields())
             self._on_register(event)
 
     def __len__(self) -> int:
@@ -123,7 +157,12 @@ class CitationRegistry:
             return len(self._units)
 
     def citation_map(self) -> dict[str, dict[str, Any]]:
-        """Every registered unit, keyed "1", "2", ... like ``build_citation_map``."""
+        """Every registered unit, keyed "1", "2", ... like ``build_citation_map``.
+
+        A unit registered by an orchestration's sub-agent also carries
+        ``agent_id``, ``agent_name`` and ``execution_id``; an agent run's
+        units do not have these keys.
+        """
         with self._lock:
             units = list(self._units)
         return {
@@ -140,6 +179,7 @@ class CitationRegistry:
                 "knowledge_base_id": unit.knowledge_base_id,
                 "text_excerpt": unit.text_excerpt,
                 "meta": unit.meta,
+                **(unit.emitter.as_fields() if unit.emitter is not None else {}),
             }
             for key, unit in enumerate(units, start=1)
         }
@@ -151,6 +191,49 @@ citation_registry_var: contextvars.ContextVar[CitationRegistry | None] = context
 current_tool_call_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "current_tool_call_id", default=None
 )
+citation_emitter_var: contextvars.ContextVar[CitationEmitter | None] = contextvars.ContextVar(
+    "citation_emitter", default=None
+)
+
+
+def _with_emitter(unit: CitationUnit) -> CitationUnit:
+    """``unit`` naming the sub-agent whose tool call is registering it."""
+    emitter = citation_emitter_var.get()
+    if emitter is None or unit.emitter is not None:
+        return unit
+    return replace(unit, emitter=emitter)
+
+
+def emitting_as(tools: dict[str, Any], *, agent_id: str | None, agent_name: str | None) -> None:
+    """Make every unit these tools register name the agent they belong to.
+
+    ``tools`` are one sub-agent's own tool objects (built per agent, never
+    shared). Each ``execute`` is wrapped to bind ``citation_emitter_var`` for
+    the call, in the context the tool runs in: the agent loop's own, or the
+    per-call copy for a concurrent call. The execution id is read from the
+    context the engine passes the tool, which is the sub-agent's own.
+    """
+    for tool in tools.values():
+        _bind_emitter(tool, agent_id, agent_name)
+
+
+def _bind_emitter(tool: Any, agent_id: str | None, agent_name: str | None) -> None:
+    inner_execute = tool.execute
+
+    def emitting_execute(arguments, context):
+        token = citation_emitter_var.set(
+            CitationEmitter(
+                agent_id=agent_id,
+                agent_name=agent_name,
+                execution_id=getattr(context, "execution_id", None),
+            )
+        )
+        try:
+            return inner_execute(arguments, context)
+        finally:
+            citation_emitter_var.reset(token)
+
+    tool.execute = emitting_execute
 
 
 def get_citation_registry() -> CitationRegistry | None:
