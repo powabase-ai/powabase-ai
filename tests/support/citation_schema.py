@@ -2,7 +2,7 @@
 
 The test bootstrap creates tables from the ORM, and message_citations has no
 ORM model. Deployments get it from the base schema plus migrations 0009 and
-0034, so this replays those two migrations' SQL. Every statement is
+0034 (and 0036 for orchestration runs), so this replays those migrations' SQL. Every statement is
 idempotent (IF NOT EXISTS), so a reused test database is upgraded in place.
 """
 
@@ -27,7 +27,7 @@ def _upgrade_sql(prefix: str) -> list[str]:
 
 
 def ensure_citation_schema(session) -> None:
-    for prefix in ("0009", "0034"):
+    for prefix in ("0009", "0034", "0036"):
         for statement in _upgrade_sql(prefix):
             session.execute(text(statement))
     session.commit()

@@ -46,6 +46,12 @@ from ..models.tenant import (
 )
 from ..services import billing_port as billing
 from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
+from ..services.citation_registry import (
+    CitationRegistry,
+    citation_registry_var,
+    track_tool_call_id,
+)
+from ..services.citations import parse_citations_from_response, persist_orchestration_citations
 from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
@@ -57,6 +63,7 @@ from ..services.run_context import (
 from ..services.session import (
     SessionNotAccessible,
     _load_tool_calls_for_runs,
+    fetch_citations_for_runs,
     persist_agent_run,
     session_id_error,
 )
@@ -1147,9 +1154,9 @@ def run_orchestration_stream(orch_id: str):
     text, as page images, or as page images only for pages classified as
     needing them (unclassified pages are images) for this run, overriding
     its stored `retrieval_config`,
-    `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
-    always ignored here: an orchestration run has no citation registry, so its
-    hits are cited by item) — and the request 400s
+    `citation_granularity` `"item"` or `"page"`, as on agent runs; it takes
+    effect when the run collects citations, see `citations_enabled`) — and the
+    request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. An
@@ -1175,11 +1182,23 @@ def run_orchestration_stream(orch_id: str):
     and the history later turns replay) is the orchestration's output: for the
     supervisor strategy, the supervisor's final answer. `content_delta` events
     stream every agent's text as it is written, sub-agents' included.
+
+    `citations_enabled` (optional boolean, default false; any caller): the run
+    collects citations as an agent run with citations does. Each sub-agent is
+    told to cite what it uses and the supervisor to keep their markers. Every
+    unit a sub-agent's tools show gets one run-wide key (`citation_registered`
+    events); the answer's markers flag the units it cites, markers naming no
+    unit are removed, and `complete` carries the cited units as `citations`.
+    All units are stored with the run; GET /runs/<run_id> returns them as
+    `citation_units`, in the agent run's shape.
     """
     data = request.get_json()
     message = data.get("message")
     if not message:
         return jsonify({"error": "message is required"}), 400
+    citations_enabled = data.get("citations_enabled", False)
+    if not isinstance(citations_enabled, bool):
+        return jsonify({"error": "citations_enabled must be a boolean"}), 400
 
     session_id = data.get("session_id")
     shape_error = session_id_error(session_id)
@@ -1267,6 +1286,7 @@ def run_orchestration_stream(orch_id: str):
                 orch_id,
                 runtime_kb_configs=runtime_kb_configs or None,
                 caller=ToolCaller.from_request(),
+                citations_enabled=citations_enabled,
             )
 
             hooks = load_hooks_for_orchestration(orch_id)
@@ -1349,7 +1369,17 @@ def run_orchestration_stream(orch_id: str):
             }
             yield f"data: {json.dumps(start_event)}\n\n"
 
+            # One citation registry per run, shared by every sub-agent, so
+            # each unit's key is unique in the run and a marker the
+            # supervisor keeps from a sub-agent's answer names one unit.
+            citation_registry = (
+                CitationRegistry(on_register=event_queue.put) if citations_enabled else None
+            )
+
             def on_event(e):
+                # Tool handlers read the call id they run under to key their
+                # citation units, as on the agent route.
+                track_tool_call_id(e)
                 event_queue.put(e)
 
             context = ExecutionContext(
@@ -1443,6 +1473,7 @@ def run_orchestration_stream(orch_id: str):
                 # idempotency keys instead of falling back to uuid4. Spec
                 # line 132: retry must collide on UNIQUE(org_id, idem_key).
                 _orch_run_id_token = set_run_id(run_id)
+                _citation_registry_token = citation_registry_var.set(citation_registry)
                 try:
                     with billing.llm_call_scope():
                         output = orchestration.run(
@@ -1456,6 +1487,7 @@ def run_orchestration_stream(orch_id: str):
                 except Exception as e:
                     error_holder.append(e)
                 finally:
+                    citation_registry_var.reset(_citation_registry_token)
                     reset_run_id(_orch_run_id_token)
                     event_queue.put(None)  # sentinel to signal completion
                     worker_let_go()
@@ -1506,6 +1538,13 @@ def run_orchestration_stream(orch_id: str):
                 # reasoning_delta: forwarded only, NOT persisted
                 if event_type == "reasoning_delta":
                     delta_count += 1
+                    yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
+                    continue
+
+                # citation_registered: forwarded only; every unit is stored at
+                # the end of the run. As on the agent route, concurrent tool
+                # calls interleave these, and they carry no seq/ts.
+                if event_type == "citation_registered":
                     yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
                     continue
 
@@ -1571,6 +1610,22 @@ def run_orchestration_stream(orch_id: str):
             if final_content is not None:
                 yield f"data: {json.dumps({'event': 'chunk', 'content': final_content})}\n\n"
 
+            # Citations: every unit the run's sub-agents registered is stored;
+            # the answer's markers decide which are flagged cited, and markers
+            # naming no unit are removed from the answer.
+            citations_for_run: list[dict] = []
+            citation_rows: list[dict] = []
+            if citation_registry is not None and len(citation_registry):
+                citation_map = citation_registry.citation_map()
+                final_content, used = parse_citations_from_response(
+                    final_content or "", citation_map
+                )
+                cited_keys = {c["key"] for c in used}
+                citation_rows = [
+                    {**unit, "cited": unit["key"] in cited_keys} for unit in citation_map.values()
+                ]
+                citations_for_run = [row for row in citation_rows if row["cited"]]
+
             # Persist result (B1: content=final_content, M2 v3: events=events_for_db).
             # The supervisor's model lives on the OrchestrationOutput.coordination_metadata
             # dict (set by the SupervisorEngine); other strategies leave it empty, in
@@ -1591,6 +1646,15 @@ def run_orchestration_stream(orch_id: str):
                 model=supervisor_model,
             )
             db.session.commit()
+
+            if citation_rows:
+                # Citation storage must never fail a run that has completed.
+                try:
+                    persist_orchestration_citations(db.session, run_id, citation_rows)
+                    db.session.commit()
+                except Exception:
+                    logger.exception("Could not store citations for orchestration run %s", run_id)
+                    db.session.rollback()
 
             # Billing: post the orchestration_run dispatch fee only on
             # success — failed runs aren't charged. Delegated agent runs are
@@ -1627,6 +1691,8 @@ def run_orchestration_stream(orch_id: str):
                 # failures from a downstream LLM rejection).
                 "error": output.error if run_status == "failed" else None,
             }
+            if citations_for_run:
+                complete_event["citations"] = citations_for_run
             yield f"data: {json.dumps(complete_event)}\n\n"
 
         except GeneratorExit:
@@ -1725,6 +1791,17 @@ def get_orchestration_run(run_id: str):
     child_run_uuids = [str(cr.id) for cr in child_runs]
     tool_calls_by_run = _load_tool_calls_for_runs(db.session, child_run_uuids)
 
+    # Every citation unit the run registered, cited or not, in the shape of an
+    # agent run's citation_units. null (not []) when they could not be loaded.
+    try:
+        citation_units = fetch_citations_for_runs(
+            db.session, [str(run.id)], include_uncited=True, owner_column="orchestration_run_id"
+        ).get(str(run.id), [])
+    except Exception:
+        logger.warning("Could not load citation units for run %s", run_id, exc_info=True)
+        db.session.rollback()
+        citation_units = None
+
     return jsonify(
         {
             "run_id": run.run_id,
@@ -1737,6 +1814,7 @@ def get_orchestration_run(run_id: str):
             "error": run.error,
             "started_at": (run.started_at.isoformat() if run.started_at else None),
             "completed_at": (run.completed_at.isoformat() if run.completed_at else None),
+            "citation_units": citation_units,
             "child_runs": [
                 {
                     "run_id": cr.run_id,

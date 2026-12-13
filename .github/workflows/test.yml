@@ -181,6 +181,9 @@ jobs:
       # service role), and that a delete takes the delegated runs with it.
       # tests/route/test_orchestration_tool_entities.py pins that a supervisor
       # is offered and runs its tool entities, and which entities are refused.
+      # tests/route/test_orchestration_citations.py pins an orchestration run's
+      # citation units end to end: announced, flagged cited by the answer,
+      # stored against the orchestration run (migration 0036) and returned.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -226,6 +229,7 @@ jobs:
             tests/route/test_orchestration_answer.py \
             tests/route/test_orchestration_session_routes.py \
             tests/route/test_orchestration_tool_entities.py \
+            tests/route/test_orchestration_citations.py \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"
