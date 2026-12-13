@@ -136,7 +136,7 @@ def persist_citations(
     citations: list[dict[str, Any]],
 ) -> None:
     """
-    Bulk-insert citation rows into ai.message_citations.
+    Bulk-insert an agent run's citation rows into ai.message_citations.
 
     Rows come from ``build_citation_map`` / ``parse_citations_from_response``,
     or from ``CitationRegistry.citation_map()`` with a ``cited`` flag added. A
@@ -152,17 +152,41 @@ def persist_citations(
         run_id: The user-facing run_id string (e.g. "run_abc123")
         citations: Citation dicts keyed as above
     """
+    _persist(db_session, "agent_runs", "run_id", run_id, citations)
+
+
+def persist_orchestration_citations(
+    db_session: Session,
+    run_id: str,
+    citations: list[dict[str, Any]],
+) -> None:
+    """Bulk-insert an orchestration run's citation rows, as ``persist_citations``
+    does for an agent run. ``run_id`` is the orchestration run's user-facing id.
+
+    A row also stores which sub-agent showed the unit (``agent_id``,
+    ``agent_name``) and in which execution (``execution_id``), when the unit
+    carries them.
+    """
+    _persist(db_session, "orchestration_runs", "orchestration_run_id", run_id, citations)
+
+
+def _persist(
+    db_session: Session,
+    run_table: str,
+    owner_column: str,
+    run_id: str,
+    citations: list[dict[str, Any]],
+) -> None:
     if not citations:
         return
 
-    # Look up the agent_runs.id from the user-facing run_id
-    result = db_session.execute(
-        text(f'SELECT id FROM "{AI_SCHEMA}".agent_runs WHERE run_id = :run_id'),
+    # Look up the run's id from its user-facing run_id
+    row = db_session.execute(
+        text(f'SELECT id FROM "{AI_SCHEMA}".{run_table} WHERE run_id = :run_id'),
         {"run_id": run_id},
-    )
-    row = result.fetchone()
+    ).fetchone()
     if not row:
-        logger.warning("Cannot persist citations: agent run %s not found", run_id)
+        logger.warning("Cannot persist citations: run %s not found in %s", run_id, run_table)
         return
     run_uuid = str(row[0])
 
@@ -172,7 +196,7 @@ def persist_citations(
 
     rows = [
         {
-            "run_id": run_uuid,
+            "owner": run_uuid,
             "citation_key": int(cite["key"]),
             "item_id": _uuid_or_none(cite.get("item_id")),
             "source_id": _uuid_or_none(cite.get("source_id")),
@@ -185,22 +209,31 @@ def persist_citations(
             "url": _clean_text(cite.get("url")),
             "knowledge_base_id": _uuid_or_none(cite.get("knowledge_base_id")),
             "cited": cite.get("cited") is not False,
+            "agent_id": _uuid_or_none(cite.get("agent_id")),
+            "agent_name": _clean_text(cite.get("agent_name")),
+            "execution_id": _clean_text(cite.get("execution_id")),
         }
         for cite in citations
     ]
+    # Only an orchestration run's units name a sub-agent; an agent run's
+    # insert is the one it has always been.
+    emitter_columns, emitter_values = "", ""
+    if owner_column == "orchestration_run_id":
+        emitter_columns = ", agent_id, agent_name, execution_id"
+        emitter_values = ", CAST(:agent_id AS uuid), :agent_name, :execution_id"
     db_session.execute(
         text(f"""
             INSERT INTO "{AI_SCHEMA}".message_citations
-            (run_id, citation_key, item_id, source_id, text_excerpt, meta,
-             kind, tool_name, call_id, title, url, knowledge_base_id, cited)
+            ({owner_column}, citation_key, item_id, source_id, text_excerpt, meta,
+             kind, tool_name, call_id, title, url, knowledge_base_id, cited{emitter_columns})
             VALUES (
-                :run_id, :citation_key, CAST(:item_id AS uuid),
+                :owner, :citation_key, CAST(:item_id AS uuid),
                 (SELECT id FROM "{AI_SCHEMA}".sources WHERE id = CAST(:source_id AS uuid)),
                 :text_excerpt, CAST(:meta AS jsonb),
                 :kind, :tool_name, :call_id, :title, :url,
-                CAST(:knowledge_base_id AS uuid), :cited
+                CAST(:knowledge_base_id AS uuid), :cited{emitter_values}
             )
-            ON CONFLICT (run_id, citation_key) DO NOTHING
+            ON CONFLICT ({owner_column}, citation_key) DO NOTHING
         """),
         rows,
     )

@@ -46,6 +46,12 @@ from ..models.tenant import (
 )
 from ..services import billing_port as billing
 from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
+from ..services.citation_registry import (
+    CitationRegistry,
+    citation_registry_var,
+    track_tool_call_id,
+)
+from ..services.citations import parse_citations_from_response, persist_orchestration_citations
 from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
@@ -57,8 +63,10 @@ from ..services.run_context import (
 from ..services.session import (
     SessionNotAccessible,
     _load_tool_calls_for_runs,
+    fetch_citations_for_runs,
     persist_agent_run,
     session_id_error,
+    strip_citation_markers,
 )
 from ..services.tool_caller import ToolCaller
 from ._runtime_kb import validate_runtime_knowledge_bases
@@ -83,6 +91,11 @@ logger = logging.getLogger(__name__)
 _ORCHESTRATION_RUN_ESTIMATED_COST = 20_000
 
 orchestrations_bp = Blueprint("orchestrations", __name__, url_prefix="/api/orchestrations")
+
+
+# The keys naming the sub-agent that showed a citation unit; every unit of an
+# orchestration run carries them, null when not recorded.
+_NO_EMITTER = {"agent_id": None, "agent_name": None, "execution_id": None}
 
 
 def _final_answer_withheld(events) -> bool:
@@ -1126,6 +1139,11 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
       - ``events`` (list) — raw events for buildReasoningSteps replay
     The legacy top-level ``events`` field is preserved for back-compat with
     older FE builds; new FE code reads per-message events instead.
+
+    An assistant message whose run cited units carries them as ``citations``
+    (the units its markers name, in the shape of ``complete.citations``), as
+    an agent session's messages do; the key is absent when the run cited
+    nothing.
     """
     denial = _verify_orchestration_session_access(session_id)
     if denial is not None:
@@ -1163,6 +1181,18 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
     child_runs_by_orch: dict[str, list[str]] = {}
     for ar in child_agent_runs:
         child_runs_by_orch.setdefault(str(ar.parent_orchestration_run_id), []).append(str(ar.id))
+
+    # The units each run's answer cites, so a reloaded session can resolve its
+    # markers without one request per run. One query for the whole session;
+    # the messages are still returned if it fails.
+    try:
+        citations_by_run = fetch_citations_for_runs(
+            db.session, orch_run_uuids, owner_column="orchestration_run_id"
+        )
+    except Exception:
+        logger.warning("Could not load citations for session %s", session_id, exc_info=True)
+        db.session.rollback()
+        citations_by_run = {}
 
     messages = []
     all_events = []
@@ -1225,6 +1255,9 @@ def get_orchestration_session_messages(orch_id: str, session_id: str):
                 assistant_msg["events"] = run_events
             if run_tool_calls:
                 assistant_msg["tool_calls"] = run_tool_calls
+            run_citations = citations_by_run.get(str(run.id))
+            if run_citations:
+                assistant_msg["citations"] = run_citations
             messages.append(assistant_msg)
 
         if run_events:
@@ -1287,9 +1320,9 @@ def run_orchestration_stream(orch_id: str):
     text, as page images, or as page images only for pages classified as
     needing them (unclassified pages are images) for this run, overriding
     its stored `retrieval_config`,
-    `citation_granularity` `"item"` or `"page"`, validated as on agent runs but
-    always ignored here: an orchestration run has no citation registry, so its
-    hits are cited by item) — and the request 400s
+    `citation_granularity` `"item"` or `"page"`, as on agent runs; it takes
+    effect when the run collects citations, see `citations_enabled`) — and the
+    request 400s
     before the stream opens if any id is malformed/unknown, any knob is out
     of range or the wrong type, any entry carries an unknown key (typos like
     `top_K` are rejected, not ignored), or the list exceeds 10 entries. An
@@ -1325,11 +1358,41 @@ def run_orchestration_stream(orch_id: str):
     is not replayed as history. An answer a PreResponse hook edited or
     blocked, or one withheld for holding tool-call markup, stays as the
     engine returned it.
+
+    `citations_enabled` (optional boolean, default false; any caller): the run
+    collects citations as an agent run with citations does. Each sub-agent is
+    told to cite what it uses. Every unit a sub-agent's tools show gets one
+    run-wide key (`citation_registered` events); the answer's markers flag the
+    units it cites, markers naming no unit are removed (from the terminal
+    `chunk` too), and `complete` carries the cited units as `citations`. All
+    units are stored with the run; GET /runs/<run_id> returns them as
+    `citation_units` and the session's messages carry each answer's cited
+    units as `citations`, in the agent run's shape plus `agent_id`,
+    `agent_name` and `execution_id`: the sub-agent whose tool call showed the
+    unit and that agent's execution (the `child_execution_id` of its
+    `delegation_started` event and the `run_id` of its entry in
+    `child_runs`). `call_id` is unique only within one execution. A page unit
+    (page citation granularity) shown by several sub-agents names the first.
+
+    How markers reach the answer depends on the strategy. Supervisor: the
+    supervisor is told to keep the markers of the answers it uses, exactly as
+    written. Sequential: the answer is the last agent's own. Parallel with two
+    or more agents: the answer is written by the engine's merging agent, whose
+    prompt is fixed and carries no such instruction, so it may drop markers.
+    Under every strategy a marker counts only if a sub-agent's answer carried
+    it: one the supervisor or the merging agent invents or renumbers to a key
+    no sub-agent used is removed. A marker renumbered to a key another
+    sub-agent did use cannot be told from a kept one. Later turns replay
+    earlier answers without their markers, since every run numbers its units
+    from 1.
     """
     data = request.get_json()
     message = data.get("message")
     if not message:
         return jsonify({"error": "message is required"}), 400
+    citations_enabled = data.get("citations_enabled", False)
+    if not isinstance(citations_enabled, bool):
+        return jsonify({"error": "citations_enabled must be a boolean"}), 400
 
     session_id = data.get("session_id")
     shape_error = session_id_error(session_id)
@@ -1418,6 +1481,7 @@ def run_orchestration_stream(orch_id: str):
                 orch_id,
                 runtime_kb_configs=runtime_kb_configs or None,
                 caller=ToolCaller.from_request(),
+                citations_enabled=citations_enabled,
             )
 
             hooks = load_hooks_for_orchestration(orch_id)
@@ -1457,7 +1521,17 @@ def run_orchestration_stream(orch_id: str):
                                     }
                                 )
                     if prior_run.content:
-                        history.append({"role": "assistant", "content": prior_run.content})
+                        # Without its citation markers, as the agent route
+                        # replays history: every run numbers its units from 1,
+                        # so a marker of an earlier turn would name a
+                        # different unit of this one, and the supervisor is
+                        # told to keep markers as written.
+                        history.append(
+                            {
+                                "role": "assistant",
+                                "content": strip_citation_markers(prior_run.content),
+                            }
+                        )
 
             # Compute reasoning_requested for the orchestrator agent so the FE
             # ReasoningPill renders. Mirrors the agents-route precheck pattern
@@ -1500,7 +1574,17 @@ def run_orchestration_stream(orch_id: str):
             }
             yield f"data: {json.dumps(start_event)}\n\n"
 
+            # One citation registry per run, shared by every sub-agent, so
+            # each unit's key is unique in the run and a marker the
+            # supervisor keeps from a sub-agent's answer names one unit.
+            citation_registry = (
+                CitationRegistry(on_register=event_queue.put) if citations_enabled else None
+            )
+
             def on_event(e):
+                # Tool handlers read the call id they run under to key their
+                # citation units, as on the agent route.
+                track_tool_call_id(e)
                 event_queue.put(e)
 
             context = ExecutionContext(
@@ -1523,8 +1607,16 @@ def run_orchestration_stream(orch_id: str):
                 ExecutionStatus.CANCELLED: AgentRunStatus.FAILED,
             }
 
+            # Every sub-agent's answer, as the supervisor (or the next agent,
+            # or the merging agent) read it: the citation markers the run's
+            # answer may pass on are the ones these carry.
+            sub_agent_answers: list[str] = []
+
             def _persist_delegate_run(payload: dict) -> None:
                 from flask import has_app_context
+
+                if isinstance(payload.get("content"), str):
+                    sub_agent_answers.append(payload["content"])
 
                 from .agents import extract_reasoning_steps
 
@@ -1594,6 +1686,7 @@ def run_orchestration_stream(orch_id: str):
                 # idempotency keys instead of falling back to uuid4. Spec
                 # line 132: retry must collide on UNIQUE(org_id, idem_key).
                 _orch_run_id_token = set_run_id(run_id)
+                _citation_registry_token = citation_registry_var.set(citation_registry)
                 try:
                     with billing.llm_call_scope():
                         output = orchestration.run(
@@ -1607,6 +1700,7 @@ def run_orchestration_stream(orch_id: str):
                 except Exception as e:
                     error_holder.append(e)
                 finally:
+                    citation_registry_var.reset(_citation_registry_token)
                     reset_run_id(_orch_run_id_token)
                     event_queue.put(None)  # sentinel to signal completion
                     worker_let_go()
@@ -1658,6 +1752,13 @@ def run_orchestration_stream(orch_id: str):
                 # reasoning_delta: forwarded only, NOT persisted
                 if event_type == "reasoning_delta":
                     delta_count += 1
+                    yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
+                    continue
+
+                # citation_registered: forwarded only; every unit is stored at
+                # the end of the run. As on the agent route, concurrent tool
+                # calls interleave these, and they carry no seq/ts.
+                if event_type == "citation_registered":
                     yield f"data: {json.dumps({'event': event_type, **event})}\n\n"
                     continue
 
@@ -1726,6 +1827,37 @@ def run_orchestration_stream(orch_id: str):
                 duration_ms,
             )
 
+            # Citations: every unit the run's sub-agents registered is stored;
+            # the answer's markers decide which are flagged cited, and markers
+            # naming no unit are removed from the answer. Done before the
+            # terminal chunk, so the chunk, `complete` and the stored run
+            # carry the same answer.
+            citations_for_run: list[dict] = []
+            citation_rows: list[dict] = []
+            if citation_registry is not None and len(citation_registry):
+                citation_map = citation_registry.citation_map()
+                # Only sub-agents see units. The supervisor, and the parallel
+                # strategy's merging agent, can only pass on a marker that a
+                # sub-agent's answer carried; one that none carried was
+                # invented or renumbered, and is removed like a marker naming
+                # no unit instead of being attributed to whatever unit has
+                # that key.
+                passed_on: set[str] = set()
+                for answer in sub_agent_answers:
+                    _, carried = parse_citations_from_response(answer, citation_map)
+                    passed_on.update(c["key"] for c in carried)
+                citable = {key: unit for key, unit in citation_map.items() if key in passed_on}
+                if final_content is not None:
+                    final_content, used = parse_citations_from_response(final_content, citable)
+                else:
+                    used = []
+                cited_keys = {c["key"] for c in used}
+                citation_rows = [
+                    {**_NO_EMITTER, **unit, "cited": unit["key"] in cited_keys}
+                    for unit in citation_map.values()
+                ]
+                citations_for_run = [row for row in citation_rows if row["cited"]]
+
             # Terminal chunk
             # `is not None`, not truthiness: a PreResponse hook may redact the
             # answer to "" (withhold it entirely). Truthiness would skip the
@@ -1754,6 +1886,15 @@ def run_orchestration_stream(orch_id: str):
                 model=supervisor_model,
             )
             db.session.commit()
+
+            if citation_rows:
+                # Citation storage must never fail a run that has completed.
+                try:
+                    persist_orchestration_citations(db.session, run_id, citation_rows)
+                    db.session.commit()
+                except Exception:
+                    logger.exception("Could not store citations for orchestration run %s", run_id)
+                    db.session.rollback()
 
             # Billing: post the orchestration_run dispatch fee only on
             # success — failed runs aren't charged. Delegated agent runs are
@@ -1790,6 +1931,8 @@ def run_orchestration_stream(orch_id: str):
                 # failures from a downstream LLM rejection).
                 "error": output.error if run_status == "failed" else None,
             }
+            if citations_for_run:
+                complete_event["citations"] = citations_for_run
             yield f"data: {json.dumps(complete_event)}\n\n"
 
         except GeneratorExit:
@@ -1888,6 +2031,17 @@ def get_orchestration_run(run_id: str):
     child_run_uuids = [str(cr.id) for cr in child_runs]
     tool_calls_by_run = _load_tool_calls_for_runs(db.session, child_run_uuids)
 
+    # Every citation unit the run registered, cited or not, in the shape of an
+    # agent run's citation_units. null (not []) when they could not be loaded.
+    try:
+        citation_units = fetch_citations_for_runs(
+            db.session, [str(run.id)], include_uncited=True, owner_column="orchestration_run_id"
+        ).get(str(run.id), [])
+    except Exception:
+        logger.warning("Could not load citation units for run %s", run_id, exc_info=True)
+        db.session.rollback()
+        citation_units = None
+
     return jsonify(
         {
             "run_id": run.run_id,
@@ -1900,6 +2054,7 @@ def get_orchestration_run(run_id: str):
             "error": run.error,
             "started_at": (run.started_at.isoformat() if run.started_at else None),
             "completed_at": (run.completed_at.isoformat() if run.completed_at else None),
+            "citation_units": citation_units,
             "child_runs": [
                 {
                     "run_id": cr.run_id,
