@@ -186,6 +186,8 @@ jobs:
       # tests/route/test_orchestration_session_routes.py pins that one
       # orchestration session is read and deleted only by its owner (or the
       # service role), and that a delete takes the delegated runs with it.
+      # tests/route/test_orchestration_tool_entities.py pins that a supervisor
+      # is offered and runs its tool entities, and which entities are refused.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -228,6 +230,7 @@ jobs:
             "tests/route/test_agent_streaming.py::TestToolLessStreamedAnswerIsCleaned" \
             tests/route/test_orchestration_answer.py \
             tests/route/test_orchestration_session_routes.py \
+            tests/route/test_orchestration_tool_entities.py \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"

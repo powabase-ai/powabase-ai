@@ -780,6 +780,35 @@ _DATABASE_TOOLS_UNAVAILABLE = (
 )
 
 
+def build_custom_tool(
+    tool_row: Tool,
+    *,
+    max_tool_output_length: int | None = None,
+    default_max_result_chars: int | None = None,
+) -> CustomTool:
+    """The HTTP tool an ``ai.tools`` row defines, billed per call.
+
+    ``max_tool_output_length`` overrides the HTTP response truncation and
+    ``default_max_result_chars`` the tool result limit, as for an agent's tools.
+    """
+    config = tool_row.config or {}
+    custom_tool = CustomTool(
+        name=tool_row.name,
+        description=tool_row.description,
+        input_schema=tool_row.input_schema,
+        endpoint=config.get("endpoint", ""),
+        method=config.get("method", "POST"),
+        headers=config.get("headers", {}),
+        timeout=config.get("timeout_seconds", get_setting("CUSTOM_TOOL_TIMEOUT")),
+    )
+    if max_tool_output_length is not None:
+        custom_tool.max_output_length = max_tool_output_length
+    if default_max_result_chars is not None:
+        custom_tool.max_result_chars = default_max_result_chars
+    _wrap_tool_execute_with_billing(custom_tool)
+    return custom_tool
+
+
 def load_all_tools_for_agent(
     agent_id: str,
     db_session,
@@ -951,22 +980,11 @@ def load_all_tools_for_agent(
         elif assignment.tool_type == "custom" and assignment.tool_id:
             tool_row = db_session.get(Tool, assignment.tool_id)
             if tool_row:
-                config = tool_row.config or {}
-                custom_tool = CustomTool(
-                    name=tool_row.name,
-                    description=tool_row.description,
-                    input_schema=tool_row.input_schema,
-                    endpoint=config.get("endpoint", ""),
-                    method=config.get("method", "POST"),
-                    headers=config.get("headers", {}),
-                    timeout=config.get("timeout_seconds", get_setting("CUSTOM_TOOL_TIMEOUT")),
+                tools[tool_row.name] = build_custom_tool(
+                    tool_row,
+                    max_tool_output_length=max_tool_output_length,
+                    default_max_result_chars=default_max_result_chars,
                 )
-                if max_tool_output_length is not None:
-                    custom_tool.max_output_length = max_tool_output_length
-                if default_max_result_chars is not None:
-                    custom_tool.max_result_chars = default_max_result_chars
-                _wrap_tool_execute_with_billing(custom_tool)
-                tools[tool_row.name] = custom_tool
 
     # 2. Knowledge search tools (auto-generated from ai.agent_knowledge_bases)
     kb_tools = build_kb_tools_for_agent(agent_id, db_session, runtime_kb_configs=runtime_kb_configs)
