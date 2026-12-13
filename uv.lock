@@ -81,7 +81,7 @@ requires-dist = [
     { name = "openai", specifier = ">=1.0.0" },
     { name = "pglast", specifier = ">=8.4" },
     { name = "pgvector", specifier = ">=0.3.0" },
-    { name = "powabase-agentic", extras = ["rerankers"], specifier = ">=0.11.0" },
+    { name = "powabase-agentic", extras = ["rerankers"], specifier = ">=0.12.0" },
     { name = "prometheus-client", specifier = ">=0.20" },
     { name = "prometheus-flask-exporter", specifier = ">=0.23.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1.0" },
@@ -2457,7 +2457,7 @@ wheels = [
 
 [[package]]
 name = "powabase-agentic"
-version = "0.11.1"
+version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -2482,9 +2482,9 @@ dependencies = [
     { name = "seaborn" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7b/ce/107d4dff59d2e6a0c66924c7581a0ffd684ec286ca3d2e079e3877fcd93a/powabase_agentic-0.11.1.tar.gz", hash = "sha256:1b6fa25b0e278ed4865bb98ace096e0c01f6026b8407a087652339537174b7bc", size = 708306, upload-time = "2026-12-08T21:54:43.469Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9f/25/3ca89cb9a2748e47f833ca069381d36848f63a3b7efe0f677ec9ce3b4a0d/powabase_agentic-0.12.0.tar.gz", hash = "sha256:b2453988e67f46337545f7b5865028af09a098d18c338e8ff83d4242b6e287b3", size = 721355, upload-time = "2026-12-13T20:57:48.728Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/92/a0/7547d49719b0a75a3aeaaac6787c71f04d118481b32c1a2b56f6c775fd50/powabase_agentic-0.11.1-py3-none-any.whl", hash = "sha256:3683a12c9a615866cffe24086cdae4aff6fff3b8a345a77ae137d5b459a2a2f9", size = 331538, upload-time = "2026-12-08T21:54:41.956Z" },
+    { url = "https://files.pythonhosted.org/packages/91/5d/f2a8ab61a8cb44468d95b362219e1d77302089d441c554ccf731fe3e998f/powabase_agentic-0.12.0-py3-none-any.whl", hash = "sha256:0c4d6bf3096a420c885767b7e212c18ba1a2687f9291ec2bcac9b5aa7b6ac386", size = 335963, upload-time = "2026-12-13T20:57:47.257Z" },
 ]
 
 [package.optional-dependencies]

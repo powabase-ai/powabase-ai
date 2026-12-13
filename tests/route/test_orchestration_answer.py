@@ -343,3 +343,30 @@ class TestOtherStrategies:
         )
 
         assert _answer(events, stored) == _everywhere("Merged: between 40 and 44.")
+
+
+class TestStreamAttribution:
+    def test_each_delta_names_the_agent_that_wrote_it(
+        self, client, app, mock_auth, auth_headers, alpha, monkeypatch
+    ):
+        events, _ = _run(client, app, alpha["orch_id"], auth_headers, monkeypatch)
+
+        run_id = next(e for e in events if e.get("event") == "start")["run_id"]
+        started = next(e for e in events if e.get("event") == "delegation_started")
+        assert (started["agent"], started["child_agent_id"]) == ("Alpha", alpha["agent_id"])
+        # The supervisor emitted it: stamped as depth 0, with no agent of its own.
+        assert started["depth"] == 0 and "agent_id" not in started
+        deltas = [e for e in events if e.get("event") == "content_delta"]
+        supervisor = [d for d in deltas if d["depth"] == 0]
+        delegate = [d for d in deltas if d["depth"] == 1]
+        assert len(supervisor) + len(delegate) == len(deltas)
+
+        assert {d["execution_id"] for d in supervisor} == {run_id}
+        assert all("agent_name" not in d and "agent_id" not in d for d in supervisor)
+        assert "".join(d["delta"] for d in supervisor if d["step"] == 1) == SUPERVISOR_PROSE
+        assert "".join(d["delta"] for d in supervisor if d["step"] == 2) == FINAL_ANSWER
+
+        assert {(d["execution_id"], d["agent_name"], d["agent_id"]) for d in delegate} == {
+            (started["child_execution_id"], "Alpha", alpha["agent_id"])
+        }
+        assert "".join(d["delta"] for d in delegate) == DELEGATE_TEXT

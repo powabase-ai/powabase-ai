@@ -784,13 +784,16 @@ class TestRunWithoutOutputContent:
         monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
 
         def emit(context):
-            context.emit_event({"type": "step_started", "step": 1})
-            context.emit_event({"type": "content_delta", "delta": "Own text. "})
-            context.emit_event({"type": "delegation_started", "agent": "Alpha"})
-            context.emit_event({"type": "step_started", "step": 1})
-            context.emit_event({"type": "content_delta", "delta": "Sub text. "})
-            context.emit_event({"type": "delegation_completed", "agent": "Alpha"})
-            context.emit_event({"type": "step_started", "step": 2})
+            # Handed straight to the callback: emit_event would stamp each
+            # event with the context's depth.
+            send = context.on_event
+            send({"type": "step_started", "step": 1})
+            send({"type": "content_delta", "delta": "Own text. "})
+            send({"type": "delegation_started", "agent": "Alpha"})
+            send({"type": "step_started", "step": 1})
+            send({"type": "content_delta", "delta": "Sub text. "})
+            send({"type": "delegation_completed", "agent": "Alpha"})
+            send({"type": "step_started", "step": 2})
 
         complete, chunks, stored = self._run(
             client, app, orch_with_agent, auth_headers, emit, status="completed", content=""
