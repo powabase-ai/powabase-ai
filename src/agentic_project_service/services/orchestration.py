@@ -66,7 +66,12 @@ def supervisor_tool_name_error(name: str, taken: set[str]) -> str | None:
 def _runtime_kbs_for_agent(configs: list[dict] | None, agent_id: str) -> list[dict] | None:
     """The runtime KB entries a sub-agent gets: those naming no agent, plus
     those whose ``agent_ids`` include it. ``agent_ids`` is routing only and
-    never reaches the tool builder."""
+    never reaches the tool builder.
+
+    A knowledge base may appear in several entries (each scoped to other
+    agents); the route's validation guarantees no agent matches two of them,
+    so each agent gets at most one entry per knowledge base, which the tool
+    builder's per-id config map relies on."""
     if configs is None:
         return None
     scoped = [
