@@ -133,7 +133,7 @@ of caller:
   `authenticated`, signed with `JWT_SECRET`). It must carry the user's id, a
   UUID, as `sub`, and an expiry as `exp`; a token without either answers `401`.
   Tokens the project's Auth service issues always have both. An end user may
-  only hold conversations, and only in *their own* sessions and runs. These 16
+  only hold conversations, and only in *their own* sessions and runs. These 18
   routes are the whole list:
 
   | Method | Path | What an end user may do |
@@ -151,13 +151,18 @@ of caller:
   | `GET` | `/api/sessions/<session_id>/runs/<run_id>/retrieved-context` | read a run's retrieved context |
   | `DELETE` | `/api/sessions/<session_id>` | delete their own session |
   | `GET` | `/api/orchestrations/<orch_id>/sessions` | list their own orchestration sessions |
+  | `GET` | `/api/orchestrations/<orch_id>/sessions/<session_id>` | read their own session of the orchestration |
+  | `DELETE` | `/api/orchestrations/<orch_id>/sessions/<session_id>` | delete their own session of the orchestration, with its runs |
   | `GET` | `/api/orchestrations/<orch_id>/sessions/<session_id>/messages` | read their own orchestration session's messages |
   | `POST` | `/api/orchestrations/<orch_id>/run/stream` | run the orchestration, in a new session or their own session of it |
   | `GET` | `/api/orchestrations/runs/<run_id>` | read an orchestration run in their own session |
 
-  There is no end-user route to create or delete an orchestration session: a
-  run creates one. No route deletes orchestration sessions at all, for any
-  caller; they stay in the database, also after their orchestration is deleted.
+  There is no end-user route to create an orchestration session: a run creates
+  one. Deleting an orchestration keeps its sessions and their runs. Such a
+  session no longer belongs to any orchestration: the two
+  `/sessions/<session_id>` routes above answer an end user `404` for it, and
+  the service role can still read and delete it through them, with any
+  orchestration id in the path.
   A session, run or paused run that is someone else's, or that a backend
   created without a `user_id`, answers `404` as if it did not exist.
 
