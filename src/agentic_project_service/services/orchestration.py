@@ -21,6 +21,7 @@ from ..models.tenant import (
     Tool,
 )
 from ..services.agent_settings import agent_parallel_tool_calls_kwargs
+from ..services.citation_registry import emitting_as
 from ..services.citations import build_citation_instruction
 from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
@@ -35,7 +36,10 @@ logger = logging.getLogger(__name__)
 
 # Appended to the supervisor's instructions in a run that collects citations.
 # Its sub-agents' answers carry run-wide keys, so a marker the supervisor
-# keeps names the same unit in its own answer.
+# keeps names the same unit in its own answer. Only the supervisor strategy
+# reads it: the sequential strategy needs none (its answer is the last
+# agent's own), and the parallel strategy's merging agent has a fixed prompt
+# the engine does not let a host extend, so it is not told to keep markers.
 SUPERVISOR_CITATION_INSTRUCTION = (
     "The specialists' answers may carry citation markers such as [3]. When your "
     "answer uses a statement that carries a marker, keep the marker next to it, "
@@ -93,7 +97,10 @@ def build_orchestration(
     not used.
 
     ``citations_enabled``: each sub-agent is told to cite what it uses, as an
-    agent run with citations is, and the supervisor to keep their markers.
+    agent run with citations is, and the supervisor to keep their markers
+    (the parallel strategy's merging agent cannot be told; see
+    ``SUPERVISOR_CITATION_INSTRUCTION``). Each sub-agent's tools then also
+    name that agent on the citation units they register.
 
     Returns (orm_model, core_orchestration).
     """
@@ -186,6 +193,8 @@ def build_orchestration(
                 runtime_kb_configs=_runtime_kbs_for_agent(runtime_kb_configs, str(agent_row.id)),
                 caller=caller,
             )
+            if citations_enabled:
+                emitting_as(agent_tools, agent_id=str(agent_row.id), agent_name=agent_row.name)
 
             entity_config = entity.config or {}
             orchestration.add_entity(

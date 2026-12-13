@@ -161,7 +161,12 @@ def persist_orchestration_citations(
     citations: list[dict[str, Any]],
 ) -> None:
     """Bulk-insert an orchestration run's citation rows, as ``persist_citations``
-    does for an agent run. ``run_id`` is the orchestration run's user-facing id."""
+    does for an agent run. ``run_id`` is the orchestration run's user-facing id.
+
+    A row also stores which sub-agent showed the unit (``agent_id``,
+    ``agent_name``) and in which execution (``execution_id``), when the unit
+    carries them.
+    """
     _persist(db_session, "orchestration_runs", "orchestration_run_id", run_id, citations)
 
 
@@ -204,20 +209,29 @@ def _persist(
             "url": _clean_text(cite.get("url")),
             "knowledge_base_id": _uuid_or_none(cite.get("knowledge_base_id")),
             "cited": cite.get("cited") is not False,
+            "agent_id": _uuid_or_none(cite.get("agent_id")),
+            "agent_name": _clean_text(cite.get("agent_name")),
+            "execution_id": _clean_text(cite.get("execution_id")),
         }
         for cite in citations
     ]
+    # Only an orchestration run's units name a sub-agent; an agent run's
+    # insert is the one it has always been.
+    emitter_columns, emitter_values = "", ""
+    if owner_column == "orchestration_run_id":
+        emitter_columns = ", agent_id, agent_name, execution_id"
+        emitter_values = ", CAST(:agent_id AS uuid), :agent_name, :execution_id"
     db_session.execute(
         text(f"""
             INSERT INTO "{AI_SCHEMA}".message_citations
             ({owner_column}, citation_key, item_id, source_id, text_excerpt, meta,
-             kind, tool_name, call_id, title, url, knowledge_base_id, cited)
+             kind, tool_name, call_id, title, url, knowledge_base_id, cited{emitter_columns})
             VALUES (
                 :owner, :citation_key, CAST(:item_id AS uuid),
                 (SELECT id FROM "{AI_SCHEMA}".sources WHERE id = CAST(:source_id AS uuid)),
                 :text_excerpt, CAST(:meta AS jsonb),
                 :kind, :tool_name, :call_id, :title, :url,
-                CAST(:knowledge_base_id AS uuid), :cited
+                CAST(:knowledge_base_id AS uuid), :cited{emitter_values}
             )
             ON CONFLICT ({owner_column}, citation_key) DO NOTHING
         """),

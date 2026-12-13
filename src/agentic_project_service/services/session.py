@@ -1382,18 +1382,22 @@ def fetch_citations_for_runs(
     written without a marker against everything the run retrieved.
 
     ``run_uuids`` are agent run ids; with ``owner_column="orchestration_run_id"``
-    they are orchestration run ids.
+    they are orchestration run ids, and each unit also carries ``agent_id``,
+    ``agent_name`` and ``execution_id``: the sub-agent that showed it and that
+    agent's execution (null when not recorded).
     """
     if owner_column not in _CITATION_OWNER_COLUMNS:
         raise ValueError(f"unknown citation owner column: {owner_column!r}")
     if not run_uuids:
         return {}
     cited_only = "" if include_uncited else "AND c.cited"
+    of_orchestration = owner_column == "orchestration_run_id"
+    emitter_columns = ", c.agent_id, c.agent_name, c.execution_id" if of_orchestration else ""
     stmt = text(
         f"""
         SELECT c.{owner_column}, c.citation_key, c.item_id, c.source_id, c.text_excerpt,
                c.meta, s.name AS source_name, c.kind, c.tool_name, c.call_id,
-               c.title, c.url, c.knowledge_base_id, c.cited
+               c.title, c.url, c.knowledge_base_id, c.cited{emitter_columns}
         FROM "{AI_SCHEMA}".message_citations c
         LEFT JOIN "{AI_SCHEMA}".sources s ON s.id = c.source_id
         WHERE c.{owner_column} IN :run_ids {cited_only}
@@ -1419,6 +1423,10 @@ def fetch_citations_for_runs(
             "knowledge_base_id": str(row[12]) if row[12] else None,
             "cited": row[13],
         }
+        if of_orchestration:
+            payload["agent_id"] = str(row[14]) if row[14] else None
+            payload["agent_name"] = row[15]
+            payload["execution_id"] = row[16]
         citations_by_run.setdefault(run_id, []).append(payload)
     return citations_by_run
 

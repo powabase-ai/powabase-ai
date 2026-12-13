@@ -190,7 +190,11 @@ jobs:
       # is offered and runs its tool entities, and which entities are refused.
       # tests/route/test_orchestration_citations.py pins an orchestration run's
       # citation units end to end: announced, flagged cited by the answer,
-      # stored against the orchestration run (migration 0036) and returned.
+      # stored against the orchestration run (migration 0036) and returned,
+      # with the real supervisor, sequential and parallel engines running
+      # each sub-agent's own knowledge_search tool (every unit names the
+      # agent and execution that showed it), a second turn, and the session's
+      # messages.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres

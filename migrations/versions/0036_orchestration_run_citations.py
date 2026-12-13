@@ -7,14 +7,32 @@ an agent run (``run_id``) or an orchestration run (``orchestration_run_id``).
 
 * ``orchestration_run_id`` is nullable, ON DELETE CASCADE like ``run_id``.
 * ``run_id`` becomes nullable; the CHECK keeps exactly one of the two set.
-  Both constraints are added NOT VALID and then validated, so existing rows
-  are checked without blocking writes while they are read.
+* ``agent_id``, ``agent_name`` and ``execution_id`` (nullable, no foreign
+  key) say which sub-agent showed an orchestration run's unit, and in which
+  of its executions. Agent runs leave them NULL.
 * A unique index on (orchestration_run_id, citation_key) gives orchestration
   rows the ON CONFLICT target agent rows have in UNIQUE (run_id,
   citation_key). NULLs are distinct, so agent rows never collide in it.
 
-Every statement is idempotent: the test bootstrap replays this file
-(tests/support/citation_schema.py).
+Locking. migrations/env.py runs an upgrade in one transaction, and every
+ALTER TABLE takes ACCESS EXCLUSIVE on ai.message_citations until that
+transaction ends. The table holds every unit of every run and can be large,
+so the transaction makes catalog changes only: the columns, DROP NOT NULL,
+and both constraints added NOT VALID, which checks new rows at once and
+scans nothing. What scans the table runs afterwards in autocommit blocks,
+each statement its own transaction, as migrations 0019 and 0022 build their
+indexes: the two VALIDATE CONSTRAINT take SHARE UPDATE EXCLUSIVE and the
+index is built CONCURRENTLY, so reads and writes of the table go on while
+they scan it. They wait without a lock_timeout: a statement waiting for one
+of these locks holds back other schema changes and VACUUM, not queries.
+
+Entering the first autocommit block commits the catalog changes; the
+revision is stamped only after the last statement. A start-up that stops in
+between runs the whole upgrade again, and every statement is idempotent
+(the test bootstrap replays this file too, tests/support/citation_schema.py).
+A CREATE INDEX CONCURRENTLY that fails leaves an INVALID index, which IF NOT
+EXISTS would keep and ON CONFLICT cannot use, so an invalid one is dropped
+before the index is built.
 
 Revision ID: 0036
 Revises: 0035
@@ -33,13 +51,17 @@ depends_on = None
 _LOCK_TIMEOUT = "SET LOCAL lock_timeout = '10s'"
 _LOCK_TIMEOUT_DEFAULT = "SET LOCAL lock_timeout TO DEFAULT"
 
+_INDEX = "uq_message_citations_orchestration_run_key"
+
 
 def upgrade():
+    # 1. Catalog changes only, in the migration's transaction.
     op.execute(_LOCK_TIMEOUT)
     op.execute(
         "ALTER TABLE ai.message_citations ADD COLUMN IF NOT EXISTS orchestration_run_id UUID"
     )
-    op.execute("ALTER TABLE ai.message_citations ALTER COLUMN run_id DROP NOT NULL")
+    for column in ("agent_id UUID", "agent_name TEXT", "execution_id TEXT"):
+        op.execute(f"ALTER TABLE ai.message_citations ADD COLUMN IF NOT EXISTS {column}")
     op.execute(
         """
         DO $$ BEGIN
@@ -52,10 +74,6 @@ def upgrade():
         """
     )
     op.execute(
-        "ALTER TABLE ai.message_citations "
-        "VALIDATE CONSTRAINT message_citations_orchestration_run_id_fkey"
-    )
-    op.execute(
         """
         DO $$ BEGIN
             ALTER TABLE ai.message_citations
@@ -65,12 +83,39 @@ def upgrade():
         END $$
         """
     )
-    op.execute("ALTER TABLE ai.message_citations VALIDATE CONSTRAINT message_citations_one_run")
-    op.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_message_citations_orchestration_run_key "
-        "ON ai.message_citations (orchestration_run_id, citation_key)"
-    )
+    op.execute("ALTER TABLE ai.message_citations ALTER COLUMN run_id DROP NOT NULL")
     op.execute(_LOCK_TIMEOUT_DEFAULT)
+
+    # 2. The scans, each in its own transaction, under locks that let reads
+    #    and writes of the table go on.
+    with op.get_context().autocommit_block():
+        op.execute(
+            "ALTER TABLE ai.message_citations "
+            "VALIDATE CONSTRAINT message_citations_orchestration_run_id_fkey"
+        )
+        op.execute(
+            "ALTER TABLE ai.message_citations VALIDATE CONSTRAINT message_citations_one_run"
+        )
+        op.execute(
+            f"""
+            DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indexrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'ai' AND c.relname = '{_INDEX}' AND NOT i.indisvalid
+                ) THEN
+                    -- The one strong lock outside the transaction above.
+                    PERFORM set_config('lock_timeout', '10s', true);
+                    DROP INDEX ai.{_INDEX};
+                END IF;
+            END $$
+            """
+        )
+        op.execute(
+            f"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {_INDEX} "
+            "ON ai.message_citations (orchestration_run_id, citation_key)"
+        )
 
 
 def downgrade():
@@ -78,7 +123,7 @@ def downgrade():
     # The previous readers know agent runs only; drop the rows they cannot own
     # before the column that names their run.
     op.execute("DELETE FROM ai.message_citations WHERE orchestration_run_id IS NOT NULL")
-    op.execute("DROP INDEX IF EXISTS ai.uq_message_citations_orchestration_run_key")
+    op.execute(f"DROP INDEX IF EXISTS ai.{_INDEX}")
     op.execute(
         "ALTER TABLE ai.message_citations DROP CONSTRAINT IF EXISTS message_citations_one_run"
     )
@@ -87,5 +132,7 @@ def downgrade():
         "DROP CONSTRAINT IF EXISTS message_citations_orchestration_run_id_fkey"
     )
     op.execute("ALTER TABLE ai.message_citations DROP COLUMN IF EXISTS orchestration_run_id")
+    for column in ("agent_id", "agent_name", "execution_id"):
+        op.execute(f"ALTER TABLE ai.message_citations DROP COLUMN IF EXISTS {column}")
     op.execute("ALTER TABLE ai.message_citations ALTER COLUMN run_id SET NOT NULL")
     op.execute(_LOCK_TIMEOUT_DEFAULT)
