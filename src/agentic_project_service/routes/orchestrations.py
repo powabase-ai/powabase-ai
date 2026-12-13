@@ -42,6 +42,7 @@ from ..models.tenant import (
     OrchestrationModel,
     OrchestrationRunModel,
     OrchestrationSessionModel,
+    Tool as ToolModel,
 )
 from ..services import billing_port as billing
 from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
@@ -176,6 +177,28 @@ def _end_user_may_run_in_session(session_id: str, orch_id: str, user_id: str | N
         return _uuid.UUID(str(session.orchestration_id)) == _uuid.UUID(orch_id)
     except ValueError:
         return False
+
+
+def _tool_entity_error(orch: OrchestrationModel, entity_ref_id) -> str | None:
+    """Why ``entity_ref_id`` cannot be a tool entity of ``orch``, or None.
+
+    A tool entity is a tool the supervisor calls itself; the sequential and
+    parallel strategies have no supervisor and would ignore it.
+    """
+    if orch.strategy != "supervisor":
+        return "tool entities are only supported for supervisor-strategy orchestrations"
+    try:
+        tool_id = _uuid.UUID(str(entity_ref_id))
+    except ValueError:
+        return "entity_ref_id must be the id of a tool"
+    tool = db.session.get(ToolModel, tool_id)
+    if tool is None:
+        return "entity_ref_id must be the id of a tool"
+    if tool.name.startswith("delegate_to_"):
+        # The supervisor's delegation tools are named delegate_to_<agent>;
+        # a tool of the same name would replace one of them.
+        return "a supervisor tool's name must not start with 'delegate_to_'"
+    return None
 
 
 def _require_uuid(value: str, label: str = "id"):
@@ -388,6 +411,25 @@ def update_orchestration(orch_id):
             ),
             400,
         )
+    if (
+        "strategy" in data
+        and data.get("strategy") != "supervisor"
+        and OrchestrationEntityModel.query.filter_by(
+            orchestration_id=orch_id, entity_type="tool"
+        ).first()
+        is not None
+    ):
+        # Only the supervisor calls tool entities; another strategy would
+        # silently drop them.
+        return (
+            jsonify(
+                {
+                    "error": "cannot change strategy away from supervisor while tool entities "
+                    "are configured; remove them first"
+                }
+            ),
+            400,
+        )
     for field in ["name", "description", "strategy", "orchestrator_config", "settings"]:
         if field in data:
             setattr(orch, field, data[field])
@@ -435,6 +477,10 @@ def add_entity(orch_id):
     entity_ref_id = data.get("entity_ref_id")
     if not entity_type or not entity_ref_id:
         return jsonify({"error": "entity_type and entity_ref_id are required"}), 400
+    if entity_type == "tool":
+        tool_error = _tool_entity_error(orch, entity_ref_id)
+        if tool_error:
+            return jsonify({"error": tool_error}), 400
 
     entity = OrchestrationEntityModel(
         orchestration_id=orch_id,

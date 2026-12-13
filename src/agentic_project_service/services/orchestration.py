@@ -18,6 +18,7 @@ from ..models.tenant import (
     OrchestrationModel,
     OrchestrationRunModel,
     OrchestrationSessionModel,
+    Tool,
 )
 from ..services.agent_settings import agent_parallel_tool_calls_kwargs
 from ..services.ai_provider_keys_resolver import (
@@ -27,7 +28,7 @@ from ..services.ai_provider_keys_resolver import (
 from ..services.session import SessionNotAccessible, same_uuid
 from ..services.settings_registry import get_setting
 from ..services.tool_caller import ToolCaller
-from ..services.tool_registry import load_all_tools_for_agent
+from ..services.tool_registry import build_custom_tool, load_all_tools_for_agent
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,27 @@ def build_orchestration(
                 # dashboard breakdown under-counts, and the
                 # idx_agent_runs_agent_created index sits on NULLs.
                 agent_id=str(agent_row.id),
+            )
+        elif entity.entity_type == "tool":
+            # A tool the supervisor calls itself, next to its delegations.
+            tool_row = db.session.get(Tool, entity.entity_ref_id)
+            if not tool_row:
+                logger.warning(
+                    "Tool %s not found for entity %s",
+                    entity.entity_ref_id,
+                    entity.id,
+                )
+                continue
+            orchestration.add_entity(
+                entity_type="tool",
+                tool=build_custom_tool(
+                    tool_row,
+                    max_tool_output_length=get_setting("MAX_TOOL_OUTPUT_LENGTH"),
+                    default_max_result_chars=get_setting("DEFAULT_MAX_RESULT_CHARS"),
+                ),
+                role_description=entity.role_description,
+                config=entity.config or {},
+                position=entity.position or 0,
             )
 
     return orch_row, orchestration
