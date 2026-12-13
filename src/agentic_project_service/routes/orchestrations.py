@@ -256,11 +256,19 @@ def _tool_entity_error(orch: OrchestrationModel, entity_ref_id) -> str | None:
     tool = db.session.get(ToolModel, tool_id)
     if tool is None:
         return "entity_ref_id must be the id of a tool"
-    if tool.name.startswith("delegate_to_"):
-        # The supervisor's delegation tools are named delegate_to_<agent>;
-        # a tool of the same name would replace one of them.
-        return "a supervisor tool's name must not start with 'delegate_to_'"
-    return None
+    # Early feedback only: build_orchestration applies the same rule on every
+    # run, since a tool can be renamed after it was attached.
+    from ..services.orchestration import supervisor_tool_name_error
+
+    attached = OrchestrationEntityModel.query.filter_by(
+        orchestration_id=orch.id, entity_type="tool"
+    ).all()
+    taken = {
+        row.name
+        for row in (db.session.get(ToolModel, e.entity_ref_id) for e in attached)
+        if row is not None
+    }
+    return supervisor_tool_name_error(tool.name, taken)
 
 
 def _require_uuid(value: str, label: str = "id"):
@@ -475,19 +483,26 @@ def update_orchestration(orch_id):
         )
     if (
         "strategy" in data
-        and data.get("strategy") != "supervisor"
+        and orch.strategy == "supervisor"
+        and data.get("strategy") != orch.strategy
         and OrchestrationEntityModel.query.filter_by(
             orchestration_id=orch_id, entity_type="tool"
         ).first()
         is not None
     ):
         # Only the supervisor calls tool entities; another strategy would
-        # silently drop them.
+        # silently drop them. Only a change away from supervisor is refused:
+        # an orchestration of another strategy can hold tool entities stored
+        # before they were checked, and a PUT resending its unchanged
+        # strategy changes nothing. An entity whose tool was deleted counts
+        # too, though a run skips it; the message says to remove those as well.
         return (
             jsonify(
                 {
                     "error": "cannot change strategy away from supervisor while tool entities "
-                    "are configured; remove them first"
+                    "are configured; remove them first (DELETE "
+                    "/api/orchestrations/<id>/entities/<entity_id>), including any whose "
+                    "tool no longer exists"
                 }
             ),
             400,
@@ -530,6 +545,21 @@ def delete_orchestration(orch_id):
 @orchestrations_bp.route("/<orch_id>/entities", methods=["POST"])
 @require_service_role
 def add_entity(orch_id):
+    """Add an entity to an orchestration.
+
+    Body: ``{entity_type, entity_ref_id, role_description?, config?,
+    position?}``. ``entity_type`` ``"agent"`` names an agent the
+    orchestration runs or delegates to; ``"tool"`` names a tool (``ai.tools``)
+    the supervisor calls itself, on a supervisor-strategy orchestration only.
+
+    For a tool entity, ``role_description`` says when the supervisor should
+    use the tool: it is added, after a blank line, to the tool's own
+    description in what the supervisor's model reads. ``config`` is stored
+    but has no effect. The tool's name must not start with ``delegate_to_``
+    or equal the name of a tool this orchestration already has (400); a tool
+    renamed into either case later is left out of runs, with a warning in the
+    log, until it is renamed back.
+    """
     orch = db.session.get(OrchestrationModel, orch_id)
     if not orch:
         return jsonify({"error": "Orchestration not found"}), 404
