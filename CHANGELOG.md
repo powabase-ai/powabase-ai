@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.23.0](https://github.com/powabase-ai/powabase-ai/compare/v0.22.0...v0.23.0) (2026-12-14)
+
+
+### Features
+
+* orchestration stream events name the agent that produced them ([#156](https://github.com/powabase-ai/powabase-ai/issues/156)) ([b242a63](https://github.com/powabase-ai/powabase-ai/commit/b242a63dfb2571b142eddd9a1e3329413850fe63))
+* orchestration sub-agents keep their own model and run settings ([#157](https://github.com/powabase-ai/powabase-ai/issues/157)) ([b06eb72](https://github.com/powabase-ai/powabase-ai/commit/b06eb72ab57494c2a58783be77a9a337f66ac9d0))
+
+
+### Bug Fixes
+
+* an orchestration applies a sub-agent's own tool rules and hooks ([#158](https://github.com/powabase-ai/powabase-ai/issues/158)) ([bd6fbc0](https://github.com/powabase-ai/powabase-ai/commit/bd6fbc03fb2b4b786520016b48bc1b67b39e7de9))
+
 ## [0.22.0](https://github.com/powabase-ai/powabase-ai/compare/v0.21.0...v0.22.0) (2026-12-13)
 
 
