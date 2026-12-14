@@ -77,7 +77,11 @@ dependencies = [
     # split tool result (`[image n]` markers), which page-granularity
     # citations need on the agent tool path; an older agentic still works,
     # with image-mode results cited per item instead of per page.
-    "powabase-agentic[rerankers]>=0.11.0",
+    # Floor at 0.12.0: every engine event names the execution that emitted it
+    # (execution_id, depth; agent_name and agent_id for a delegated agent),
+    # content deltas carry their step, and delegation events their child_agent_id,
+    # which the orchestration stream documents as its contract.
+    "powabase-agentic[rerankers]>=0.12.0",
     "pglast>=8.4",
 ]
 

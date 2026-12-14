@@ -1358,6 +1358,18 @@ def run_orchestration_stream(orch_id: str):
     supervisor strategy, the supervisor's final answer. `content_delta` events
     stream every agent's text as it is written, sub-agents' included.
 
+    Every event from the engine names who produced it: `execution_id` and
+    `depth`. `depth` 0 with `execution_id` equal to the `start` event's
+    `run_id` is the orchestration's own agent (the supervisor). A sub-agent's
+    events have `depth` 1 or more, `agent_name`, `agent_id` (its `agents.id`)
+    and the `execution_id` its `delegation_started` event names as
+    `child_execution_id`. The supervisor's own events carry no `agent_id` or
+    `agent_name`. When present, `agent_id` names the agent that emitted the
+    event, never the one it delegates to: on `delegation_started` and
+    `delegation_completed` the agent delegated to is `child_agent_id`.
+    `content_delta` events carry their `step`, so a client can tell the
+    supervisor's final step from prose in a step that ended in a delegation.
+
     A run that ends without an answer keeps the last partial answer instead
     of "". Under the supervisor strategy that is the supervisor's own last
     text, for a failed run and for a completed one whose final step wrote
