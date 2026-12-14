@@ -82,6 +82,36 @@ def _runtime_kbs_for_agent(configs: list[dict] | None, agent_id: str) -> list[di
     return scoped or None
 
 
+def _delegate_config(entity_config: dict | None, agent_settings: dict) -> dict:
+    """The entity config an agent runs with in the orchestration: the agent's
+    own ``max_steps`` unless the entity sets one for this orchestration.
+
+    An agent with no ``max_steps`` of its own keeps the engine's limit for a
+    delegated run (10), which is lower than the 25 it gets when run alone
+    (routes/agents.py). Raising it here would change every existing
+    orchestration, so it is left as it was; set ``max_steps`` on the agent or
+    on the entity to change it."""
+    config = dict(entity_config or {})
+    max_steps = agent_settings.get("max_steps")
+    if (
+        "max_steps" not in config
+        and isinstance(max_steps, int)
+        and not isinstance(max_steps, bool)
+    ):
+        config["max_steps"] = max_steps
+    return config
+
+
+def _delegate_run_options(agent_settings: dict) -> dict:
+    """The agent's own run settings, as it runs with them alone
+    (routes/agents.py): its fallback model and its timeout."""
+    return {
+        key: agent_settings[key]
+        for key in ("fallback_model", "timeout_seconds")
+        if agent_settings.get(key) is not None
+    }
+
+
 def build_orchestration(
     orch_id: str,
     runtime_kb_configs: list[dict] | None = None,
@@ -179,6 +209,7 @@ def build_orchestration(
             system_prompt = agent_row.system_prompt or ""
             if citations_enabled:
                 system_prompt = f"{system_prompt}\n\n{build_citation_instruction()}".strip()
+            agent_settings = agent_row.settings or {}
             agent = Agent(
                 model=agent_row.model,
                 system_prompt=system_prompt,
@@ -186,6 +217,8 @@ def build_orchestration(
                 api_key=resolve_api_key_or_raise_for_drop_using(
                     agent_row.model, provider_keys, dropped
                 ),
+                temperature=agent_settings.get("temperature"),
+                max_tokens=agent_settings.get("max_tokens"),
                 reasoning_effort=(agent_row.settings or {}).get("reasoning_effort"),
                 **agent_parallel_tool_calls_kwargs(agent_row.settings),
             )
@@ -201,7 +234,7 @@ def build_orchestration(
             if citations_enabled:
                 emitting_as(agent_tools, agent_id=str(agent_row.id), agent_name=agent_row.name)
 
-            entity_config = entity.config or {}
+            entity_config = _delegate_config(entity.config, agent_settings)
             orchestration.add_entity(
                 entity_type="agent",
                 agent=agent,
@@ -209,6 +242,7 @@ def build_orchestration(
                 config=entity_config,
                 position=entity.position or 0,
                 agent_tools=agent_tools,
+                run_options=_delegate_run_options(agent_settings),
                 # Pass through the registered agent's UUID so DelegateTool
                 # can echo it back via on_run_complete; without this, child
                 # agent_runs persist with agent_id NULL, the per-agent
