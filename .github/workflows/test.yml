@@ -198,6 +198,10 @@ jobs:
       # tests/route/test_orchestration_delegate_settings.py pins that a
       # sub-agent keeps its temperature, max tokens, step limit, fallback model
       # and timeout when an orchestration runs it.
+      # tests/route/test_orchestration_delegate_guardrails.py pins that a
+      # sub-agent's tool input rules and hooks are applied when an
+      # orchestration runs it (approval hooks excepted), with the real engine
+      # and a scripted model.
       - name: Create the Supabase roles the migrations grant to
         env:
           PGPASSWORD: postgres
@@ -243,6 +247,7 @@ jobs:
             tests/route/test_orchestration_tool_entities.py \
             tests/route/test_orchestration_citations.py \
             tests/route/test_orchestration_delegate_settings.py \
+            tests/route/test_orchestration_delegate_guardrails.py \
             -q -rs | tee pytest-store.log
           if grep -Eq "[0-9]+ (skipped|deselected|xfailed|xpassed)" pytest-store.log; then
             echo "::error::the store tier did not run every test; this job must run all of them"
