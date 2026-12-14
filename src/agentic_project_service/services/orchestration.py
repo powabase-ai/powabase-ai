@@ -23,6 +23,7 @@ from ..models.tenant import (
 from ..services.agent_settings import agent_parallel_tool_calls_kwargs
 from ..services.citation_registry import emitting_as
 from ..services.citations import build_citation_instruction
+from ..services.hook_loader import load_hooks_for_agent, load_tool_rules_for_agent
 from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
     resolve_api_key_or_raise_for_drop_using,
@@ -102,14 +103,29 @@ def _delegate_config(entity_config: dict | None, agent_settings: dict) -> dict:
     return config
 
 
-def _delegate_run_options(agent_settings: dict) -> dict:
-    """The agent's own run settings, as it runs with them alone
-    (routes/agents.py): its fallback model and its timeout."""
-    return {
+def _delegate_run_options(agent_settings: dict, agent_id: str) -> dict:
+    """What the agent runs with alone (routes/agents.py) and must keep when an
+    orchestration runs it: its fallback model, its timeout, the input rules of
+    its tools and its hooks.
+
+    The rules and hooks are the agent's guardrails; without them a tool call
+    the agent refuses alone would go through here. ``approval`` hooks are the
+    exception: an orchestration has no approve endpoint, so they are left out
+    (as they are for the orchestration's own hooks) and the tool runs without
+    the approval, as it did before hooks were passed at all.
+    """
+    options = {
         key: agent_settings[key]
         for key in ("fallback_model", "timeout_seconds")
         if agent_settings.get(key) is not None
     }
+    tool_rules = load_tool_rules_for_agent(agent_id)
+    if tool_rules:
+        options["tool_rules"] = tool_rules
+    hooks = load_hooks_for_agent(agent_id, approval=False)
+    if hooks:
+        options["hooks"] = hooks
+    return options
 
 
 def build_orchestration(
@@ -242,7 +258,7 @@ def build_orchestration(
                 config=entity_config,
                 position=entity.position or 0,
                 agent_tools=agent_tools,
-                run_options=_delegate_run_options(agent_settings),
+                run_options=_delegate_run_options(agent_settings, str(agent_row.id)),
                 # Pass through the registered agent's UUID so DelegateTool
                 # can echo it back via on_run_complete; without this, child
                 # agent_runs persist with agent_id NULL, the per-agent

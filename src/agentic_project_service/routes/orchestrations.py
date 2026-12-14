@@ -107,14 +107,25 @@ def _final_answer_withheld(events) -> bool:
     return any(e.get("type") == "final_answer_withheld" for e in events)
 
 
-def _preresponse_edited(events) -> bool:
-    """True if a PreResponse hook modified or blocked the answer for this run."""
+def _preresponse_edited(events, *, supervised: bool) -> bool:
+    """True if a PreResponse hook modified or blocked the answer for this run.
+
+    A sub-agent's own PreResponse hooks run too. Under the supervisor strategy
+    (``supervised``) they edit what the supervisor reads, not the run's
+    answer, so only the supervisor's own events count (``depth`` 0, or no
+    ``depth`` from an engine that does not stamp its events). The other
+    strategies' answer is made of their agents' answers, so every agent's
+    hook counts.
+    """
     for e in events:
         if (
             e.get("type") == "hook_result"
             and e.get("hook_event") == "PreResponse"
             and (e.get("modified") or e.get("blocked"))
         ):
+            depth = e.get("depth")
+            if supervised and isinstance(depth, int) and depth > 0:
+                continue
             return True
     return False
 
@@ -1380,6 +1391,14 @@ def run_orchestration_stream(orch_id: str):
     blocked, or one withheld for holding tool-call markup, stays as the
     engine returned it.
 
+    A sub-agent runs with its own guardrails, as it does alone: the input
+    rules of its tools and its hooks. Their `hook_result` events carry the
+    sub-agent's `agent_id` and `agent_name`. A sub-agent's PreResponse hook
+    edits the answer the supervisor reads from it, not the run's answer.
+    `approval` hooks are the exception: an orchestration run has no approve
+    endpoint, so a sub-agent's approval hooks are not applied and the tool
+    call runs.
+
     `citations_enabled` (optional boolean, default false; any caller): the run
     collects citations as an agent run with citations does. Each sub-agent is
     told to cite what it uses. Every unit a sub-agent's tools show gets one
@@ -1808,7 +1827,10 @@ def run_orchestration_stream(orch_id: str):
             # run, which later turns replay as history, holds the answer alone.
             final_content = output.content
             if streaming_enabled:
-                if output.content is not None and _preresponse_edited(events_for_db):
+                answer_edited = _preresponse_edited(
+                    events_for_db, supervised=orch_row.strategy == "supervisor"
+                )
+                if output.content is not None and answer_edited:
                     logger.warning(
                         "PreResponse hook edited a STREAMED orchestration answer "
                         "(run=%s); live clients saw pre-hook content before the "
@@ -1828,9 +1850,7 @@ def run_orchestration_stream(orch_id: str):
                     # text the user was reading; see _PartialAnswer. Never
                     # when a PreResponse hook edited or blocked the answer or
                     # agentic withheld it: then no answer is the answer.
-                    answer_removed = _preresponse_edited(events_for_db) or (
-                        _final_answer_withheld(events_for_db)
-                    )
+                    answer_removed = answer_edited or _final_answer_withheld(events_for_db)
                     final_content = (
                         ""
                         if answer_removed

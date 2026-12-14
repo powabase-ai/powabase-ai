@@ -101,6 +101,10 @@ def _install_fakes(monkeypatch, entities, agent_rows, load_tools_calls):
         lambda key: {"MAX_TOOL_OUTPUT_LENGTH": 1000, "DEFAULT_MAX_RESULT_CHARS": 500}[key],
     )
     monkeypatch.setattr(orch_service, "load_all_tools_for_agent", fake_load_all_tools_for_agent)
+    # The agents' own tool rules and hooks are read from tables these fakes do
+    # not have; the agents here have none.
+    monkeypatch.setattr(orch_service, "load_tool_rules_for_agent", lambda agent_id: {})
+    monkeypatch.setattr(orch_service, "load_hooks_for_agent", lambda agent_id, approval=True: [])
     monkeypatch.setattr(orch_service, "Orchestration", _FakeOrchestrationEngine)
 
 

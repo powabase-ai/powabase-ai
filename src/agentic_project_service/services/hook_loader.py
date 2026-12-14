@@ -8,16 +8,20 @@ from ..models.tenant import AgentTool
 logger = logging.getLogger(__name__)
 
 
-def load_hooks_for_agent(agent_id: str) -> list[HookConfig]:
-    """Load hook configs from ai.hooks for an agent."""
+def load_hooks_for_agent(agent_id: str, *, approval: bool = True) -> list[HookConfig]:
+    """Load hook configs from ai.hooks for an agent.
+
+    ``approval=False`` leaves out the agent's ``approval`` hooks, for a run
+    nobody can approve: an orchestration running the agent has no approve
+    endpoint, so the hook would hold the tool call until its wait timed out.
+    """
     # Import here to avoid circular imports at module level
     from ..models.tenant import Hook
 
-    rows = (
-        Hook.query.filter_by(agent_id=agent_id, enabled=True)
-        .order_by(Hook.position, Hook.created_at)
-        .all()
-    )
+    query = Hook.query.filter_by(agent_id=agent_id, enabled=True)
+    if not approval:
+        query = query.filter(Hook.type != "approval")
+    rows = query.order_by(Hook.position, Hook.created_at).all()
     return [
         HookConfig(
             event=row.event,
