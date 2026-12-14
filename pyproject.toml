@@ -80,9 +80,7 @@ dependencies = [
     # Floor at 0.12.0: every engine event names the execution that emitted it
     # (execution_id, depth; agent_name and agent_id for a delegated agent),
     # content deltas carry their step, and delegation events their child_agent_id,
-    # which the orchestration stream documents as its contract. 0.12.0 also
-    # adds DelegateTool / OrchestrationEntity run_options, which
-    # services/orchestration.py passes (an older agentic raises TypeError).
+    # which the orchestration stream documents as its contract.
     "powabase-agentic[rerankers]>=0.12.0",
     "pglast>=8.4",
 ]
