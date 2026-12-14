@@ -80,6 +80,8 @@ class TestDelegateSettings:
         entity = _built_entity(app, settings, {})
 
         assert (entity.agent.temperature, entity.agent.max_tokens) == (None, None)
+        # No step limit of its own: the engine's limit for a delegated run stays
+        # (10), not the 25 the agent gets when run alone.
         assert "max_steps" not in entity.config
         assert entity.run_options == {}
 

@@ -84,7 +84,13 @@ def _runtime_kbs_for_agent(configs: list[dict] | None, agent_id: str) -> list[di
 
 def _delegate_config(entity_config: dict | None, agent_settings: dict) -> dict:
     """The entity config an agent runs with in the orchestration: the agent's
-    own ``max_steps`` unless the entity sets one for this orchestration."""
+    own ``max_steps`` unless the entity sets one for this orchestration.
+
+    An agent with no ``max_steps`` of its own keeps the engine's limit for a
+    delegated run (10), which is lower than the 25 it gets when run alone
+    (routes/agents.py). Raising it here would change every existing
+    orchestration, so it is left as it was; set ``max_steps`` on the agent or
+    on the entity to change it."""
     config = dict(entity_config or {})
     max_steps = agent_settings.get("max_steps")
     if (
