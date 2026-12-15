@@ -740,6 +740,12 @@ def _handle_storage_error(
         )
 
 
+def _derivative_missing(err: StorageError) -> bool:
+    """Whether Storage said the derivative is not there (as opposed to
+    refusing to serve it for now)."""
+    return err.reported_status == 404 or err.status_code == 404
+
+
 def get_page_texts_from_derivative(
     source: dict,
     storage: SupabaseStorage | None = None,
@@ -747,7 +753,13 @@ def get_page_texts_from_derivative(
     """Load per-page texts from page_text derivatives.
 
     Returns:
-        List of per-page text strings (sorted by page number), or None.
+        List of per-page text strings (sorted by page number), or None when
+        the source has no page_text derivatives or one of them is missing.
+
+    Raises:
+        StorageError: Storage refused a page (after ``download``'s own
+            retries). Returning None here would index the source without
+            page ranges; the indexing task re-queues a StorageError instead.
     """
     derivatives = source.get("derivatives", {})
     pt_derivs = derivatives.get("page_text", [])
@@ -786,6 +798,14 @@ def get_page_texts_from_derivative(
     with ThreadPoolExecutor(max_workers=min(len(paths), 10)) as pool:
         try:
             page_texts = list(pool.map(_download, paths))
+        except StorageError as e:
+            if not _derivative_missing(e):
+                # Storage refused a page for longer than download() retries.
+                # Without every page the index would be built without page
+                # ranges and still read "indexed": let the task re-queue.
+                raise
+            logger.warning("A page_text derivative is missing: %s", e)
+            return None
         except Exception as e:
             logger.warning("Failed to download page texts in parallel: %s", e)
             return None
@@ -850,7 +870,12 @@ def get_page_images_from_derivative(
 
 
 def get_text_derivative_content(storage: SupabaseStorage, source: dict) -> str | None:
-    """Get the text content from source derivatives."""
+    """Get the text content from source derivatives.
+
+    None when no derivative is there. A derivative Storage refused to serve
+    (after ``download``'s own retries) raises ``StorageError``, which the
+    indexing task re-queues, instead of reading as absent.
+    """
     derivatives = source.get("derivatives", {})
 
     for deriv_type in ["markdown", "text", "html"]:
@@ -863,6 +888,12 @@ def get_text_derivative_content(storage: SupabaseStorage, source: dict) -> str |
                     try:
                         content_bytes = storage.download_from_path(storage_path)
                         return content_bytes.decode("utf-8")
+                    except StorageError as e:
+                        if not _derivative_missing(e):
+                            # Refused, not absent: reading it as absent fails
+                            # the source with "No text derivative found".
+                            raise
+                        logger.warning(f"Failed to download {deriv_type} derivative: {e}")
                     except Exception as e:
                         logger.warning(f"Failed to download {deriv_type} derivative: {e}")
 

@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import re
+import time
 from urllib.parse import quote
 
 from anyascii import anyascii
@@ -31,6 +32,14 @@ def _reported_status(response: httpx.Response) -> int:
         if isinstance(code, str) and code.isdigit():
             return int(code)
     return response.status_code
+
+
+# A download Storage refused for a moment is asked again after each of these
+# pauses (seconds). 429 is what Storage answers when its database has no
+# connection free; 502/503/504 come from a proxy in front of it; a transport
+# error (no answer) is retried the same way. Any other answer is final.
+DOWNLOAD_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+DOWNLOAD_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 
 
 class StorageError(Exception):
@@ -265,9 +274,31 @@ class SupabaseStorage:
         return self.stream_download(bucket_id, path, chunk_size)
 
     def download(self, bucket_id: str, path: str) -> bytes:
-        """Download a file from storage."""
+        """Download a file from storage.
+
+        A refusal that may pass (``DOWNLOAD_RETRY_STATUSES``, or no answer at
+        all) is asked again after each of ``DOWNLOAD_RETRY_DELAYS``; the last
+        refusal raises ``StorageError`` with its status.
+        """
         path = path.lstrip("/")
-        response = self._request("GET", f"/object/{_object_url_path(bucket_id, path)}")
+        url_path = f"/object/{_object_url_path(bucket_id, path)}"
+        for delay in (*DOWNLOAD_RETRY_DELAYS, None):
+            try:
+                response = self._request("GET", url_path)
+            except StorageError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+                continue
+            if response.status_code in DOWNLOAD_RETRY_STATUSES and delay is not None:
+                logger.warning(
+                    "Storage answered %s for a download; asking again in %.0f s",
+                    response.status_code,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            break
 
         if response.status_code == 404:
             raise StorageError(f"File not found: {bucket_id}/{path}", 404)
