@@ -39,8 +39,9 @@ def test_enrich_pre_check_scales_with_kb_size(recording_billing):
     with patch.object(enrichment_route, "_count_enrichable_items_for_kb", return_value=1000):
         enrichment_route._enrich_check_balance(kb_id="kb-test")
 
-    # For 1000 items @ _ENRICHMENT_PER_ITEM_MAX_CREDITS=60, expect 60_000 credits
-    assert recording_billing.balance_checks == [60_000], (
+    # For 1000 items @ _ENRICHMENT_PER_ITEM_MAX_CREDITS=160 (gpt-5.4-mini, the
+    # default enrichment model, prices up to 3x gpt-5-mini), expect 160_000.
+    assert recording_billing.balance_checks == [160_000], (
         f"Pre-check should scale with KB size; got {recording_billing.balance_checks} "
         f"for 1000-item KB"
     )

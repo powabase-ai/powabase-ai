@@ -44,9 +44,14 @@ def test_no_setting_offers_the_retired_model():
 
 
 def test_every_default_is_one_of_its_settings_choices():
-    for key in FORMERLY_GPT_5_MINI:
-        d = sr.SETTINGS_REGISTRY[key]
-        assert d.default in d.choices, key
+    """Over every setting that has choices, so a future default change that
+    leaves its own picker cannot land."""
+    wrong = [
+        key
+        for key, d in sr.SETTINGS_REGISTRY.items()
+        if d.choices and d.default is not None and d.default not in d.choices
+    ]
+    assert wrong == []
 
 
 def test_the_copilot_offers_the_replacement_not_the_retired_model():
