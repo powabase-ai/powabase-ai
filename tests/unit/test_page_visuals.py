@@ -401,7 +401,15 @@ class TestKbOptions:
         [
             ({"page_visuals": None}, None),
             ({"page_visuals": {}}, None),
-            ({"page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"}}, None),
+            ({"page_visuals": {"model": "gpt-5.4-mini", "reasoning_effort": "low"}}, None),
+            (
+                # Shut down by OpenAI on 2026-12-11: no longer offered.
+                {"page_visuals": {"model": "gpt-5-mini"}},
+                (
+                    "retrieval_config.page_visuals.model must be a vision model from "
+                    "PAGE_VISUAL_MODEL's choices"
+                ),
+            ),
             ({"page_visuals": {"model": "lyceum/z-ai/glm-5.3-flash"}}, None),
             (
                 {"page_visuals": {"model": "lyceum/z-ai/glm-5.3"}},
