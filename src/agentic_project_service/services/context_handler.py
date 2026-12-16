@@ -793,7 +793,12 @@ def _should_enrich_query(
         # Check if query enrichment is explicitly enabled
         qe_cfg = db_ret_cfg.get("query_enrichment")
         if isinstance(qe_cfg, dict) and qe_cfg.get("enabled"):
-            return True, qe_cfg.get("model") or None, qe_cfg.get("reasoning_effort") or None
+            effort = qe_cfg.get("reasoning_effort")
+            return (
+                True,
+                qe_cfg.get("model") or None,
+                effort if isinstance(effort, str) and effort else None,
+            )
 
     return False, None, None
 
@@ -1031,6 +1036,7 @@ def execute_retrieval(
             "enriched_query": pre_enriched_query,
             "keyword_query": pre_keyword_query,
             "model": enrichment_model or QUERY_ENRICHMENT_DEFAULT_MODEL,
+            "reasoning_effort": enrichment_effort,
             "method": "llm_enrichment",
         }
         if result.get("error"):
