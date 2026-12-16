@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.23.2](https://github.com/powabase-ai/powabase-ai/compare/v0.23.1...v0.23.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* an agent's knowledge search enriches the query at the knowledge base's reasoning effort ([#162](https://github.com/powabase-ai/powabase-ai/issues/162)) ([7918260](https://github.com/powabase-ai/powabase-ai/commit/7918260f18b4e2883eab5fc4bcc40e2edb651668))
+* settings default to gpt-5.4-mini and no picker offers a model OpenAI shut down in Oct/Dec 2026 ([#163](https://github.com/powabase-ai/powabase-ai/issues/163)) ([9859bbd](https://github.com/powabase-ai/powabase-ai/commit/9859bbdd86fdb6a96909de3bc26b8bd1ab64fe11))
+
 ## [0.23.1](https://github.com/powabase-ai/powabase-ai/compare/v0.23.0...v0.23.1) (2026-12-16)
 
 
