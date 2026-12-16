@@ -32,7 +32,13 @@ from ..services.graph_index_store import GraphIndexStore
 from ..services import pg_bm25_index, pg_vector_index
 from ..services.bm25_build_outcome import record_bm25_build_outcome
 from ..services.page_index_store import PageIndexStore
-from ..services.storage import StorageError, SupabaseStorage, get_storage
+from ..services.storage import (
+    DOWNLOAD_RETRY_DELAYS,
+    StorageError,
+    SupabaseStorage,
+    get_storage,
+    is_transient_storage_error,
+)
 from ..services.settings_registry import get_setting
 from ..services.sparse_retrieval import (
     SparseIndexStore,
@@ -58,6 +64,17 @@ MAX_ATTEMPTS = int(os.getenv("INDEXING_MAX_ATTEMPTS", "3"))
 # of cleanup tries), yet stays short of the 30 s the BM25 index build waits
 # before its first retry.
 MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS = 10
+
+# How long a source waits, per attempt already spent, before it is re-queued
+# after a storage error: 60 s, then 120 s. Storage refusing downloads usually
+# means its database has no connection free, which lasts as long as the load
+# that caused it; re-queued at once, the attempts bound would be spent within
+# the same overload.
+STORAGE_REQUEUE_COUNTDOWN_S = 60
+
+# Strategies whose indexes carry page ranges, and so read the per-page texts.
+# full_document and doc2json do not: a refused page must not re-queue them.
+_STRATEGIES_WITHOUT_PAGE_TEXTS = frozenset({"full_document", "doc2json"})
 
 # How many times index_source runs again, MOVE_CONFLICT_REQUEUE_COUNTDOWN_SECONDS
 # apart, when a transient database error (pg_bm25_index.is_transient_db_error:
@@ -687,12 +704,14 @@ def _handle_storage_error(
     idempotency_parts: list | None = None,
     cause: str = "persistent storage error",
     countdown: float | None = None,
+    countdown_per_attempt: float | None = None,
 ) -> None:
     """Transient-error recovery (StorageError, or a write that raced a
     partition move), folded into the single attempts bound.
 
     Under the bound: reset to 'pending' and re-dispatch (the re-dispatch
-    re-claims, incrementing attempts), after ``countdown`` seconds when given.
+    re-claims, incrementing attempts), after ``countdown`` seconds when given,
+    or ``countdown_per_attempt`` times the attempts already spent.
     At/over the bound: mark 'failed'. No Celery self.retry -- that would run a
     second, uncomposed counter.
     """
@@ -702,6 +721,8 @@ def _handle_storage_error(
         {"id": indexed_source_id},
     ).fetchone()
     attempts = row.attempts if row else MAX_ATTEMPTS
+    if countdown_per_attempt is not None:
+        countdown = countdown_per_attempt * attempts
 
     if attempts < MAX_ATTEMPTS:
         result = db.session.execute(
@@ -740,6 +761,29 @@ def _handle_storage_error(
         )
 
 
+class DerivativeUnreadableError(Exception):
+    """Storage will not serve a derivative that is there (a policy denial, an
+    invalid key or path, a server error): asking again cannot help, so the
+    source fails at once with this message."""
+
+
+def _derivative_missing(err: StorageError) -> bool:
+    """Whether Storage said the derivative is not there."""
+    return err.reported_status == 404 or err.status_code == 404
+
+
+def _raise_unless_missing(err: StorageError, what: str) -> None:
+    """Return if Storage said *what* is not there. Otherwise raise: *err*
+    itself when Storage may serve it later (the indexing task re-queues a
+    StorageError), or DerivativeUnreadableError when it will not."""
+    if _derivative_missing(err):
+        return
+    if is_transient_storage_error(err):
+        raise err
+    status = err.reported_status if err.reported_status is not None else "no status"
+    raise DerivativeUnreadableError(f"Storage refused {what} ({status}): {err}") from err
+
+
 def get_page_texts_from_derivative(
     source: dict,
     storage: SupabaseStorage | None = None,
@@ -747,7 +791,21 @@ def get_page_texts_from_derivative(
     """Load per-page texts from page_text derivatives.
 
     Returns:
-        List of per-page text strings (sorted by page number), or None.
+        List of per-page text strings (sorted by page number), or None when
+        there are none to use: ``storage`` is None, the source has no
+        page_text derivatives, one has no or a malformed ``storage_path``,
+        Storage says one is not there, or another error (such as a page that
+        is not UTF-8) occurs. The source is then indexed without page ranges.
+
+    Raises:
+        DerivativeUnreadableError: Storage will not serve a page that is
+            there (see ``_raise_unless_missing``).
+        StorageError: Storage refused a page for a reason that may pass,
+            after ``download``'s retries. The indexing task re-queues it.
+
+    Every page is downloaded before deciding, so the outcome does not depend
+    on page order: a page refused for good fails the source; otherwise a
+    missing page gives None; otherwise a refusal that may pass raises.
     """
     derivatives = source.get("derivatives", {})
     pt_derivs = derivatives.get("page_text", [])
@@ -777,18 +835,43 @@ def get_page_texts_from_derivative(
         paths.append((parts[0], parts[1]))
 
     # Download in parallel
-    def _download(bucket_and_path: tuple[str, str]) -> str:
-        raw = storage.download(bucket_and_path[0], bucket_and_path[1])
+    def _download(bucket_and_path: tuple[str, str]) -> str | StorageError:
+        try:
+            raw = storage.download(
+                bucket_and_path[0], bucket_and_path[1], retry_delays=DOWNLOAD_RETRY_DELAYS
+            )
+        except StorageError as e:
+            return e
         return raw.decode("utf-8")
 
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=min(len(paths), 10)) as pool:
         try:
-            page_texts = list(pool.map(_download, paths))
+            results = list(pool.map(_download, paths))
         except Exception as e:
             logger.warning("Failed to download page texts in parallel: %s", e)
             return None
+
+    errors = [
+        (f"{bucket}/{path}", r)
+        for (bucket, path), r in zip(paths, results)
+        if isinstance(r, StorageError)
+    ]
+    if errors:
+        # A page left out would index the source without page ranges while it
+        # still reads "indexed", so only a page that is not there may do that.
+        refused_for_good = [
+            (p, e)
+            for p, e in errors
+            if not _derivative_missing(e) and not is_transient_storage_error(e)
+        ]
+        missing = [(p, e) for p, e in errors if _derivative_missing(e)]
+        where, err = (refused_for_good or missing or errors)[0]
+        _raise_unless_missing(err, f"the page_text derivative {where}")
+        logger.warning("A page_text derivative is missing: %s", err)
+        return None
+    page_texts = results
 
     return page_texts if page_texts else None
 
@@ -850,7 +933,15 @@ def get_page_images_from_derivative(
 
 
 def get_text_derivative_content(storage: SupabaseStorage, source: dict) -> str | None:
-    """Get the text content from source derivatives."""
+    """Get the text content from source derivatives.
+
+    None when no derivative is there, or one could not be decoded. A
+    derivative Storage refused raises instead of reading as absent (see
+    ``_raise_unless_missing``): StorageError, which the indexing task
+    re-queues, when the refusal may pass (after ``download``'s retries);
+    DerivativeUnreadableError, which fails the source, when it will not.
+    The next derivative type is tried only when this one is not there.
+    """
     derivatives = source.get("derivatives", {})
 
     for deriv_type in ["markdown", "text", "html"]:
@@ -861,8 +952,16 @@ def get_text_derivative_content(storage: SupabaseStorage, source: dict) -> str |
                 storage_path = deriv.get("storage_path")
                 if storage_path:
                     try:
-                        content_bytes = storage.download_from_path(storage_path)
+                        content_bytes = storage.download_from_path(
+                            storage_path, retry_delays=DOWNLOAD_RETRY_DELAYS
+                        )
                         return content_bytes.decode("utf-8")
+                    except StorageError as e:
+                        # Refused, not absent: reading it as absent would fail
+                        # the source with "No text derivative found", or for
+                        # doc2json with use_images index it from images alone.
+                        _raise_unless_missing(e, f"the {deriv_type} derivative {storage_path}")
+                        logger.warning(f"Failed to download {deriv_type} derivative: {e}")
                     except Exception as e:
                         logger.warning(f"Failed to download {deriv_type} derivative: {e}")
 
@@ -1985,7 +2084,11 @@ def _run_index_body(
         logger.info(f"Loaded text content: {len(content)} chars")
 
     # Extract page_texts from derivative metadata (available for PDF sources)
-    page_texts = get_page_texts_from_derivative(source, storage=storage)
+    page_texts = (
+        None
+        if strategy in _STRATEGIES_WITHOUT_PAGE_TEXTS
+        else get_page_texts_from_derivative(source, storage=storage)
+    )
 
     # Set the cost accumulator on this thread's context BEFORE the
     # strategy dispatch so each asyncio.run() snapshot below inherits
@@ -2417,12 +2520,13 @@ def index_source(
             "error": "Indexing timed out",
         }
 
-    except StorageError:
+    except StorageError as e:
         # No `claimed` guard and no `if indexed_source_id`: every storage call
         # lives inside _run_index_body, which only runs post-claim with a
         # resolved id. The checks above it are pure DB reads. Both writes inside
         # the handler are fenced anyway, so a pre-claim raise would be a no-op.
         logger.error("Storage error during indexing of %s", source_id, exc_info=True)
+        status = e.reported_status if e.reported_status is not None else "no answer"
         _handle_storage_error(
             knowledge_base_id=knowledge_base_id,
             source_id=source_id,
@@ -2431,8 +2535,23 @@ def index_source(
             provider_keys=provider_keys,
             idempotency_action=idempotency_action,
             idempotency_parts=idempotency_parts,
+            cause=f"storage error {status}",
+            countdown_per_attempt=STORAGE_REQUEUE_COUNTDOWN_S,
         )
         return {"status": "retrying_or_failed", "source_id": source_id}
+
+    except DerivativeUnreadableError as e:
+        # Same post-claim reasoning as above. Asking Storage again cannot
+        # help, so fail now with the reason rather than spend the attempts.
+        logger.error("Indexing of %s cannot read a derivative: %s", source_id, e)
+        db.session.rollback()
+        _fenced_mark_failed(indexed_source_id, task_id, str(e))
+        return {
+            "status": "error",
+            "source_id": source_id,
+            "knowledge_base_id": knowledge_base_id,
+            "error": str(e),
+        }
 
     except Exception as exc:
         if (
