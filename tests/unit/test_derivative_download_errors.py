@@ -104,9 +104,7 @@ def test_a_passing_refusal_is_retried(real_storage, monkeypatch, no_sleep, statu
 
 def test_a_refusal_reported_in_the_body_is_retried(real_storage, monkeypatch, no_sleep):
     """storage-api can answer 400 with the real status in the body."""
-    calls = _answers(
-        monkeypatch, _response(400, b'{"statusCode":"429"}'), _response(200, b"page")
-    )
+    calls = _answers(monkeypatch, _response(400, b'{"statusCode":"429"}'), _response(200, b"page"))
     assert real_storage.download("b", "p.txt", retry_delays=DELAYS) == b"page"
     assert len(calls) == 2
 
@@ -202,9 +200,11 @@ def test_each_retry_logs_a_warning_naming_the_file_and_attempt(
 
 def test_giving_up_logs_an_error_naming_the_file(real_storage, monkeypatch, no_sleep, caplog):
     _answers(monkeypatch, *[_response(429)] * TRIES)
-    with caplog.at_level(logging.WARNING, logger=storage_mod.logger.name):
-        with pytest.raises(StorageError):
-            real_storage.download("b", "p.txt", retry_delays=DELAYS)
+    with (
+        caplog.at_level(logging.WARNING, logger=storage_mod.logger.name),
+        pytest.raises(StorageError),
+    ):
+        real_storage.download("b", "p.txt", retry_delays=DELAYS)
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(errors) == 1
     assert "b/p.txt" in errors[0].getMessage()
@@ -248,9 +248,7 @@ class _FakeStorage:
 
 def _source(pages: int, *, markdown: bool = True) -> dict:
     derivatives = {
-        "page_text": [
-            {"page": p, "storage_path": f"d/s/page_{p}.txt"} for p in range(1, pages + 1)
-        ]
+        "page_text": [{"page": p, "storage_path": f"d/s/page_{p}.txt"} for p in range(1, pages + 1)]
     }
     if markdown:
         derivatives["markdown"] = [{"storage_path": "d/s/full.md"}]
@@ -483,9 +481,7 @@ def test_strategies_with_page_ranges_load_page_texts(run_index, strategy):
 def test_the_requeue_pause_grows_with_the_attempts(monkeypatch, mock_db_session, attempts):
     from types import SimpleNamespace
 
-    mock_db_session.execute.return_value.fetchone.return_value = SimpleNamespace(
-        attempts=attempts
-    )
+    mock_db_session.execute.return_value.fetchone.return_value = SimpleNamespace(attempts=attempts)
     mock_db_session.execute.return_value.rowcount = 1
     queued: list[dict] = []
     monkeypatch.setattr(indexing.index_source, "apply_async", lambda **kw: queued.append(kw))

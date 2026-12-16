@@ -7,6 +7,7 @@ Supabase Storage API.
 import hashlib
 import logging
 import os
+import random
 import re
 import time
 from urllib.parse import quote
@@ -34,12 +35,22 @@ def _reported_status(response: httpx.Response) -> int:
     return response.status_code
 
 
-# A download Storage refused for a moment is asked again after each of these
-# pauses (seconds). 429 is what Storage answers when its database has no
-# connection free; 502/503/504 come from a proxy in front of it; a transport
-# error (no answer) is retried the same way. Any other answer is final.
+# A download Storage refused for a moment may be asked again: 429 is what
+# Storage answers when its database has no connection free; 502/503/504 come
+# from a proxy in front of it. Retrying is opt-in (``download``'s
+# ``retry_delays``): background work such as indexing passes
+# DOWNLOAD_RETRY_DELAYS, while interactive callers keep a single try so an
+# overload does not turn into gateway timeouts and more load.
 DOWNLOAD_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 DOWNLOAD_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+
+# Transport errors that may pass. Others (an unsupported protocol, a redirect
+# loop) will fail the same way every time.
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 class StorageError(Exception):
@@ -71,6 +82,16 @@ class StorageError(Exception):
             response.status_code,
             reported_status=_reported_status(response),
         )
+
+
+def is_transient_storage_error(err: "StorageError") -> bool:
+    """Whether Storage may serve the request if asked again: a refusal in
+    ``DOWNLOAD_RETRY_STATUSES``, or no answer because of a transport error
+    that may pass. An error with no status and no such cause (an invalid path,
+    a request never sent) is final."""
+    if err.status_code is None:
+        return isinstance(err.__cause__, _TRANSIENT_TRANSPORT_ERRORS)
+    return err.reported_status in DOWNLOAD_RETRY_STATUSES
 
 
 def _object_url_path(bucket_id: str, path: str = "") -> str:
@@ -139,8 +160,13 @@ class SupabaseStorage:
             f"{_public.rstrip('/')}/storage/v1" if _public else None
         )
 
-    def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        """Make a request to the Storage API."""
+    def _request(
+        self, method: str, path: str, *, log_failure: bool = True, **kwargs
+    ) -> httpx.Response:
+        """Make a request to the Storage API.
+
+        ``log_failure=False`` leaves logging a transport error to the caller.
+        """
         url = f"{self.storage_url}{path}"
         headers = {**self.headers, **kwargs.pop("headers", {})}
 
@@ -148,7 +174,8 @@ class SupabaseStorage:
             response = httpx.request(method, url, headers=headers, timeout=30, **kwargs)
             return response
         except httpx.RequestError as e:
-            logger.error(f"Storage request failed: {e}")
+            if log_failure:
+                logger.error(f"Storage request failed: {e}")
             raise StorageError(f"Storage request failed: {e}") from e
 
     def list_buckets(self) -> list[dict]:
@@ -273,47 +300,60 @@ class SupabaseStorage:
         bucket_id, path = parts
         return self.stream_download(bucket_id, path, chunk_size)
 
-    def download(self, bucket_id: str, path: str) -> bytes:
+    def download(self, bucket_id: str, path: str, *, retry_delays: tuple[float, ...] = ()) -> bytes:
         """Download a file from storage.
 
-        A refusal that may pass (``DOWNLOAD_RETRY_STATUSES``, or no answer at
-        all) is asked again after each of ``DOWNLOAD_RETRY_DELAYS``; the last
-        refusal raises ``StorageError`` with its status.
+        With ``retry_delays``, a refusal that may pass (see
+        :func:`is_transient_storage_error`) is asked again after a jittered
+        pause of up to each delay in turn; the last one raises
+        ``StorageError``. Without, the first answer is final.
         """
         path = path.lstrip("/")
+        where = f"{bucket_id}/{path}"
         url_path = f"/object/{_object_url_path(bucket_id, path)}"
-        for delay in (*DOWNLOAD_RETRY_DELAYS, None):
+        tries = len(retry_delays) + 1
+        for attempt, delay in enumerate((*retry_delays, None), start=1):
             try:
-                response = self._request("GET", url_path)
-            except StorageError:
-                if delay is None:
-                    raise
-                time.sleep(delay)
-                continue
-            if response.status_code in DOWNLOAD_RETRY_STATUSES and delay is not None:
-                logger.warning(
-                    "Storage answered %s for a download; asking again in %.0f s",
-                    response.status_code,
-                    delay,
-                )
-                time.sleep(delay)
-                continue
-            break
+                response = self._request("GET", url_path, log_failure=False)
+            except StorageError as e:
+                err = StorageError(f"Failed to download {where}: {e}")
+                err.__cause__ = e.__cause__
+            else:
+                if response.status_code == 200:
+                    return response.content
+                if response.status_code == 404:
+                    err = StorageError(f"File not found: {where}", 404)
+                else:
+                    err = StorageError.from_response(f"Failed to download {where}", response)
+            if delay is None or not is_transient_storage_error(err):
+                if attempt > 1:
+                    logger.error(
+                        "Storage download of %s failed after %d tries: %s", where, attempt, err
+                    )
+                elif err.status_code is None:
+                    logger.error("%s", err)
+                raise err
+            pause = random.uniform(0, delay)
+            logger.warning(
+                "Storage download of %s failed (%s), attempt %d/%d; asking again in %.1f s",
+                where,
+                err.status_code if err.status_code is not None else "no answer",
+                attempt,
+                tries,
+                pause,
+            )
+            time.sleep(pause)
+        raise AssertionError("unreachable")
 
-        if response.status_code == 404:
-            raise StorageError(f"File not found: {bucket_id}/{path}", 404)
-        if response.status_code != 200:
-            raise StorageError.from_response("Failed to download file", response)
-
-        return response.content
-
-    def download_from_path(self, storage_path: str) -> bytes:
-        """Download a file using the full storage path."""
+    def download_from_path(
+        self, storage_path: str, *, retry_delays: tuple[float, ...] = ()
+    ) -> bytes:
+        """Download a file using the full storage path (see :meth:`download`)."""
         parts = storage_path.split("/", 1)
         if len(parts) != 2:
             raise StorageError(f"Invalid storage path: {storage_path}")
         bucket_id, path = parts
-        return self.download(bucket_id, path)
+        return self.download(bucket_id, path, retry_delays=retry_delays)
 
     def download_to_file(self, storage_path: str, fileobj, chunk_size: int = 1024 * 1024) -> int:
         """Stream a file (full ``bucket/path``) into *fileobj*; return bytes written.
