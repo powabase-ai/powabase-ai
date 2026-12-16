@@ -88,3 +88,68 @@ def test_the_copilot_offers_the_replacement_not_the_retired_model():
 
 def test_the_copilot_offers_no_shut_down_model():
     assert sorted(m for _, m in COPILOT_MODEL_OPTIONS if m in SHUT_DOWN) == []
+
+
+# --- with powabase-agentic 0.12.1: the defaults that run, and stored names ---
+
+
+def _model_names(value) -> list[str]:
+    """Every string in a nested config."""
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _model_names(v)]
+    if isinstance(value, (list, tuple)):
+        return [s for v in value for s in _model_names(v)]
+    return [value] if isinstance(value, str) else []
+
+
+def test_no_strategy_default_names_a_shut_down_model():
+    """STRATEGY_REGISTRY's default configs are written into every new KB."""
+    from agentic_project_service.strategies.registry import STRATEGY_REGISTRY
+
+    named = {
+        (name, s)
+        for name, entry in STRATEGY_REGISTRY.items()
+        for s in _model_names([entry["default_indexing_config"], entry["default_retrieval_config"]])
+        if s.rsplit("/", 1)[-1] in SHUT_DOWN
+    }
+    assert sorted(named) == []
+
+
+def test_the_kb_defaults_the_studio_reads_name_no_shut_down_model():
+    from agentic_project_service.routes import config as config_route
+
+    assert config_route.QUERY_ENRICHMENT_DEFAULT_MODEL not in SHUT_DOWN
+    assert config_route.METADATA_ENRICHMENT_DEFAULT_MODEL not in SHUT_DOWN
+
+
+def test_the_service_installs_the_retired_model_alias():
+    import litellm
+
+    import agentic_project_service  # noqa: F401  -- the service imports agentic
+
+    assert litellm.model_alias_map["gpt-5-mini"] == "gpt-5.4-mini"
+    assert litellm.model_alias_map["o3"] == "gpt-5.4"
+
+
+def test_a_stored_setting_naming_a_shut_down_model_reads_as_its_replacement():
+    defn = sr.SETTINGS_REGISTRY["VISION_MODEL"]
+    assert sr._resolve("VISION_MODEL", defn, {"VISION_MODEL": "gpt-5-mini"}) == REPLACEMENT
+
+
+def test_the_settings_page_shows_a_stored_shut_down_model_as_its_replacement(monkeypatch):
+    monkeypatch.setattr(sr, "_load_overrides", lambda: {"PAGE_VISUAL_MODEL": "gpt-5-mini"})
+    shown = {
+        s["key"]: s["value"]
+        for c in sr.get_all_settings()["categories"].values()
+        for s in c["settings"]
+    }
+    assert shown["PAGE_VISUAL_MODEL"] == REPLACEMENT
+
+
+def test_a_kb_that_stores_a_shut_down_page_visuals_model_still_saves():
+    """A retrieval_config write re-validates page_visuals; a KB saved before
+    the shutdown with gpt-5-mini must not start failing with a 400."""
+    from agentic_project_service.services.page_visuals import page_visuals_config_error
+
+    assert page_visuals_config_error({"page_visuals": {"model": "gpt-5-mini"}}) is None
+    assert page_visuals_config_error({"page_visuals": {"model": "not-a-model"}}) is not None

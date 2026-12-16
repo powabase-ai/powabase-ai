@@ -55,9 +55,18 @@ def test_parallel_tool_calls_must_be_a_boolean(value):
     )
 
 
-# litellm refuses parallel_tool_calls for these (UnsupportedParamsError, no
-# request sent).
-REFUSING_MODELS = ["o3", "o3-mini", "o4-mini", "o3-pro", "openai/o3-mini", "ollama_chat/llama3"]
+# These do not take parallel_tool_calls: the o-series as Azure serves it, and
+# providers litellm refuses it for (UnsupportedParamsError, no request sent).
+# OpenAI's own o-series ids now run as gpt-5.4 models, which take it
+# (powabase-agentic's retired_models).
+REFUSING_MODELS = [
+    "azure/o3",
+    "azure/o3-mini",
+    "azure/o4-mini",
+    "azure/o3-pro",
+    "azure/responses/o3-mini",
+    "ollama_chat/llama3",
+]
 TAKING_MODELS = [
     "gpt-5-mini",
     "gpt-5.2",
@@ -85,8 +94,8 @@ def test_the_setting_is_kept_for_a_model_that_takes_it(model):
 
 @pytest.mark.parametrize("settings", [{}, {"parallel_tool_calls": None}, None])
 def test_no_setting_is_fine_on_any_model(settings):
-    assert agent_settings_error(settings, "o3-mini") is None
-    assert parallel_tool_calls_model_error(settings, "o3-mini") is None
+    assert agent_settings_error(settings, "azure/o3-mini") is None
+    assert parallel_tool_calls_model_error(settings, "azure/o3-mini") is None
 
 
 # litellm cannot resolve these, so whether they take the parameter is unknown:
@@ -143,7 +152,7 @@ def test_agent_model_error(body, error):
 
 
 def test_the_type_is_checked_before_the_model():
-    assert agent_settings_error({"parallel_tool_calls": "no"}, "o3-mini") == (
+    assert agent_settings_error({"parallel_tool_calls": "no"}, "azure/o3-mini") == (
         "settings.parallel_tool_calls must be true, false or null"
     )
 
@@ -281,7 +290,7 @@ def test_create_checks_the_default_model_when_none_is_given():
     with (
         _SERVICE_ROLE,
         patch.object(agents_route, "db") as db,
-        patch.object(agents_route, "get_setting", return_value="o3-mini"),
+        patch.object(agents_route, "get_setting", return_value="azure/o3-mini"),
         _client() as client,
     ):
         resp = client.post(
@@ -291,25 +300,27 @@ def test_create_checks_the_default_model_when_none_is_given():
         )
 
     assert resp.status_code == 400
-    assert "o3-mini" in resp.get_json()["error"]
+    assert "azure/o3-mini" in resp.get_json()["error"]
     db.session.execute.assert_not_called()
 
 
 def test_update_refuses_the_setting_for_the_stored_model():
-    resp, db = _patch({"settings": {"parallel_tool_calls": False}}, stored=("o3", {}))
+    resp, db = _patch({"settings": {"parallel_tool_calls": False}}, stored=("azure/o3", {}))
 
     assert resp.status_code == 400
-    assert "the model o3:" in resp.get_json()["error"]
+    assert "the model azure/o3:" in resp.get_json()["error"]
     assert _update_params(db) == {}
 
 
 def test_update_refuses_a_new_model_that_does_not_take_the_stored_setting():
     """A PATCH that changes only the model is checked against the settings
     the agent keeps."""
-    resp, db = _patch({"model": "o3-mini"}, stored=("gpt-5-mini", {"parallel_tool_calls": False}))
+    resp, db = _patch(
+        {"model": "azure/o3-mini"}, stored=("gpt-5-mini", {"parallel_tool_calls": False})
+    )
 
     assert resp.status_code == 400
-    assert "the model o3-mini:" in resp.get_json()["error"]
+    assert "the model azure/o3-mini:" in resp.get_json()["error"]
     assert _update_params(db) == {}
 
 
@@ -321,14 +332,14 @@ def test_update_to_a_model_that_takes_it_or_without_the_setting_is_stored(stored
     assert resp.status_code == 200
     assert _update_params(db)["model"] == "gpt-5-mini"
 
-    resp, db = _patch({"model": "o3-mini"}, stored=("gpt-4o", {"max_steps": 6}))
+    resp, db = _patch({"model": "azure/o3-mini"}, stored=("gpt-4o", {"max_steps": 6}))
     assert resp.status_code == 200
-    assert _update_params(db)["model"] == "o3-mini"
+    assert _update_params(db)["model"] == "azure/o3-mini"
 
 
 def test_update_of_both_checks_the_pair_without_reading_the_row():
     resp, db = _patch(
-        {"model": "o4-mini", "settings": {"parallel_tool_calls": False}},
+        {"model": "azure/o4-mini", "settings": {"parallel_tool_calls": False}},
         stored=("gpt-5-mini", {}),
     )
     assert resp.status_code == 400
@@ -336,7 +347,7 @@ def test_update_of_both_checks_the_pair_without_reading_the_row():
 
     resp, db = _patch(
         {"model": "gpt-5-mini", "settings": {"parallel_tool_calls": False}},
-        stored=("o3", {}),
+        stored=("azure/o3", {}),
     )
     assert resp.status_code == 200
     assert [c for c in db.session.execute.call_args_list if "SELECT" in str(c.args[0])] == []
@@ -378,7 +389,7 @@ def test_update_reads_the_stored_row_under_a_lock():
 
 
 def test_a_refused_update_releases_the_lock():
-    resp, db = _patch({"model": "o3"}, stored=("gpt-5-mini", {"parallel_tool_calls": False}))
+    resp, db = _patch({"model": "azure/o3"}, stored=("gpt-5-mini", {"parallel_tool_calls": False}))
 
     assert resp.status_code == 400
     db.session.rollback.assert_called_once_with()
@@ -386,7 +397,7 @@ def test_a_refused_update_releases_the_lock():
 
 
 def test_update_of_an_agent_that_does_not_exist_is_not_found():
-    resp, db = _patch({"model": "o3-mini"}, stored=None)
+    resp, db = _patch({"model": "azure/o3-mini"}, stored=None)
     assert resp.status_code == 404
     assert _update_params(db) == {}
 

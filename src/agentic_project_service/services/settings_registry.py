@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.llm.retired_models import resolve as resolve_retired_model
 from agentic.llm.setup import BERGET_MODEL_IDS, LYCEUM_MODEL_IDS, LYCEUM_MODELS
 from flask import g, has_app_context
 from sqlalchemy import text
@@ -1651,11 +1652,18 @@ def _resolve(key: str, defn: SettingDef, overrides: dict[str, str]) -> Any:
     raw = overrides.get(key)
     if raw is not None:
         try:
-            return _coerce(raw, defn.type)
+            return _current_model(_coerce(raw, defn.type))
         except (ValueError, TypeError):
             logger.warning("Bad stored value for %s=%r, using default", key, raw)
 
     return defn.default
+
+
+def _current_model(value: Any) -> Any:
+    """A stored model name OpenAI has shut down reads as the model it now runs
+    as (``agentic.llm.retired_models``), so it matches a picker option and is
+    what a caller is told; every other value is returned unchanged."""
+    return resolve_retired_model(value) if isinstance(value, str) else value
 
 
 def get_all_settings() -> dict:
@@ -1687,7 +1695,7 @@ def get_all_settings() -> dict:
         value = defn.default
         if raw is not None:
             try:
-                value = _coerce(raw, defn.type)
+                value = _current_model(_coerce(raw, defn.type))
             except (ValueError, TypeError):
                 pass
 
