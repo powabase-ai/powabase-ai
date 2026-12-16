@@ -36,15 +36,12 @@ _LLM_MODEL_CHOICES = [
     "gpt-5.4-nano",
     "gpt-5.2",
     "gpt-5.2-pro",
-    "gpt-5",
-    "gpt-5-nano",
     "gpt-4.1",
     "gpt-4.1-mini",
-    "gpt-4.1-nano",
-    "o3",
-    "o3-mini",
-    "o3-pro",
-    "o4-mini",
+    # OpenAI shut gpt-5, gpt-5-nano, o3 and o3-pro down on 2026-12-11, and
+    # o3-mini, o4-mini and gpt-4.1-nano on 2026-10-23. A stored setting still
+    # naming one runs as the gpt-5.4 model of its tier (powabase-agentic's
+    # retired_models).
     # Anthropic
     "claude-fable-5-1",
     "claude-opus-5-5",

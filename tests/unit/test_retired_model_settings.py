@@ -1,8 +1,10 @@
 """No setting defaults to, or offers, a model OpenAI has shut down.
 
-OpenAI shut gpt-5-mini down on 2026-12-11; a call naming it fails with a
-404. The settings that defaulted to it default to gpt-5.4-mini, and no model
-picker offers it. (A stored config that still names it runs as gpt-5.4-mini:
+OpenAI shut gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro, o3 and o3-pro down on
+2026-12-11, and o1, o1-pro, o3-mini, o4-mini and gpt-4.1-nano on 2026-10-23;
+a call naming one fails with a 404. The settings that defaulted to gpt-5-mini
+default to gpt-5.4-mini, and no model picker offers a shut-down model. (A
+stored config that still names one runs as the gpt-5.4 model of its tier:
 the agentic library maps the name.)
 """
 
@@ -15,6 +17,20 @@ from agentic_project_service.services.copilot_config import COPILOT_MODEL_OPTION
 
 RETIRED = "gpt-5-mini"
 REPLACEMENT = "gpt-5.4-mini"
+
+SHUT_DOWN = {
+    "gpt-5",
+    "gpt-5-mini",
+    "gpt-5-nano",
+    "gpt-5-pro",
+    "o3",
+    "o3-pro",
+    "o1",
+    "o1-pro",
+    "o3-mini",
+    "o4-mini",
+    "gpt-4.1-nano",
+}
 
 FORMERLY_GPT_5_MINI = [
     "VISION_MODEL",
@@ -39,8 +55,18 @@ def test_no_setting_defaults_to_the_retired_model():
     assert [k for k, d in sr.SETTINGS_REGISTRY.items() if d.default == RETIRED] == []
 
 
-def test_no_setting_offers_the_retired_model():
-    assert [k for k, d in sr.SETTINGS_REGISTRY.items() if RETIRED in (d.choices or [])] == []
+def test_no_setting_offers_a_shut_down_model():
+    offered = {
+        (key, model)
+        for key, d in sr.SETTINGS_REGISTRY.items()
+        for model in (d.choices or [])
+        if model in SHUT_DOWN
+    }
+    assert sorted(offered) == []
+
+
+def test_no_setting_defaults_to_a_shut_down_model():
+    assert [k for k, d in sr.SETTINGS_REGISTRY.items() if d.default in SHUT_DOWN] == []
 
 
 def test_every_default_is_one_of_its_settings_choices():
@@ -58,3 +84,7 @@ def test_the_copilot_offers_the_replacement_not_the_retired_model():
     models = [model for _, model in COPILOT_MODEL_OPTIONS]
     assert RETIRED not in models
     assert REPLACEMENT in models
+
+
+def test_the_copilot_offers_no_shut_down_model():
+    assert sorted(m for _, m in COPILOT_MODEL_OPTIONS if m in SHUT_DOWN) == []
