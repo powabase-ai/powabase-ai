@@ -44,6 +44,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
+from agentic.llm.retired_models import resolve as resolve_retired_model
+
 from .llm_call import with_llm_key
 from .settings_registry import SETTINGS_REGISTRY, get_setting
 
@@ -269,9 +271,13 @@ def page_visuals_config_error(retrieval_config: Mapping[str, Any]) -> str | None
             return f"retrieval_config.page_visuals.{key} must be a non-empty string"
     # The same choices as the project settings: a text-only model or a
     # mistyped effort would make every call fail, and the KB would quietly
-    # show every page as an image.
+    # show every page as an image. A model OpenAI has shut down is checked as
+    # the model it now runs as, so a KB saved with one still saves.
     model = block.get("model")
-    if model is not None and model not in SETTINGS_REGISTRY["PAGE_VISUAL_MODEL"].choices:
+    if (
+        model is not None
+        and resolve_retired_model(model) not in SETTINGS_REGISTRY["PAGE_VISUAL_MODEL"].choices
+    ):
         return (
             "retrieval_config.page_visuals.model must be a vision model from "
             "PAGE_VISUAL_MODEL's choices"

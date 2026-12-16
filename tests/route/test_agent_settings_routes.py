@@ -42,13 +42,13 @@ def _stored(app, agent_id):
 
 class TestParallelToolCallsIsCheckedAgainstTheModel:
     def test_create_refuses_it_for_an_o_series_model(self, client, app, mock_auth, auth_headers):
-        resp = _create(client, auth_headers, "o3-mini", {"parallel_tool_calls": False})
+        resp = _create(client, auth_headers, "azure/o3-mini", {"parallel_tool_calls": False})
 
         assert resp.status_code == 400
-        assert resp.get_json() == {"error": REFUSED.format(model="o3-mini")}
+        assert resp.get_json() == {"error": REFUSED.format(model="azure/o3-mini")}
         with app.app_context():
             count = db.session.execute(
-                text("""SELECT count(*) FROM "ai".agents WHERE model = 'o3-mini'""")
+                text("""SELECT count(*) FROM "ai".agents WHERE model = 'azure/o3-mini'""")
             ).scalar()
         assert count == 0
 
@@ -59,10 +59,12 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
         assert created.status_code == 201
         agent_id = created.get_json()["id"]
 
-        resp = client.patch(f"/api/agents/{agent_id}", json={"model": "o3"}, headers=auth_headers)
+        resp = client.patch(
+            f"/api/agents/{agent_id}", json={"model": "azure/o3"}, headers=auth_headers
+        )
 
         assert resp.status_code == 400
-        assert resp.get_json() == {"error": REFUSED.format(model="o3")}
+        assert resp.get_json() == {"error": REFUSED.format(model="azure/o3")}
         model, settings = _stored(app, agent_id)
         assert model == "gpt-5-mini"
         assert settings == {"parallel_tool_calls": False}
@@ -70,7 +72,7 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
     def test_a_settings_only_patch_is_checked_against_the_stored_model(
         self, client, app, mock_auth, auth_headers
     ):
-        created = _create(client, auth_headers, "o4-mini", {})
+        created = _create(client, auth_headers, "azure/o4-mini", {})
         agent_id = created.get_json()["id"]
 
         resp = client.patch(
@@ -80,11 +82,11 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
         )
 
         assert resp.status_code == 400
-        assert resp.get_json() == {"error": REFUSED.format(model="o4-mini")}
+        assert resp.get_json() == {"error": REFUSED.format(model="azure/o4-mini")}
         assert _stored(app, agent_id)[1] == {}
 
     def test_a_model_that_takes_it_is_saved(self, client, app, mock_auth, auth_headers):
-        created = _create(client, auth_headers, "o3-mini", {"max_steps": 6})
+        created = _create(client, auth_headers, "azure/o3-mini", {"max_steps": 6})
         agent_id = created.get_json()["id"]
 
         resp = client.patch(
@@ -105,7 +107,7 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
         self, client, mock_auth, auth_headers
     ):
         resp = client.patch(
-            f"/api/agents/{uuid.uuid4()}", json={"model": "o3"}, headers=auth_headers
+            f"/api/agents/{uuid.uuid4()}", json={"model": "azure/o3"}, headers=auth_headers
         )
         assert resp.status_code == 404
 
@@ -116,10 +118,10 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
         assert resp.get_json() == {"error": UNKNOWN.format(model="not-a-model")}
 
     def test_two_racing_patches_cannot_both_pass(self, client, app, mock_auth, auth_headers):
-        """One PATCH changes the model to o3, the other sets
+        """One PATCH changes the model to azure/o3, the other sets
         parallel_tool_calls; each alone is fine against the row it read. The
-        second waits for the first's row lock, so it reads o3 and is refused
-        instead of leaving o3 with the setting."""
+        second waits for the first's row lock, so it reads azure/o3 and is refused
+        instead of leaving azure/o3 with the setting."""
         created = _create(client, auth_headers, "gpt-5-mini", {})
         agent_id = created.get_json()["id"]
 
@@ -133,7 +135,7 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
                 {"id": agent_id},
             )
             first.execute(
-                text("""UPDATE "ai".agents SET model = 'o3' WHERE id = :id"""),
+                text("""UPDATE "ai".agents SET model = 'azure/o3' WHERE id = :id"""),
                 {"id": agent_id},
             )
 
@@ -160,8 +162,8 @@ class TestParallelToolCallsIsCheckedAgainstTheModel:
 
         resp = answer["resp"]
         assert resp.status_code == 400
-        assert resp.get_json() == {"error": REFUSED.format(model="o3")}
-        assert _stored(app, agent_id) == ("o3", {})
+        assert resp.get_json() == {"error": REFUSED.format(model="azure/o3")}
+        assert _stored(app, agent_id) == ("azure/o3", {})
 
 
 class TestTheModelMustBeAString:

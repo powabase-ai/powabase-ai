@@ -61,18 +61,12 @@ COPILOT_MODEL_OPTIONS = [
     ("GPT-5.6", "gpt-5.6"),
     ("GPT-5.2 Pro", "gpt-5.2-pro"),
     ("GPT-5.2", "gpt-5.2"),
-    ("GPT-5", "gpt-5"),
-    ("GPT-5 Mini", "gpt-5-mini"),
+    ("GPT-5.4", "gpt-5.4"),
+    ("GPT-5.4 Mini", "gpt-5.4-mini"),
     ("GPT-4.1", "gpt-4.1"),
     ("GPT-4.1 Mini", "gpt-4.1-mini"),
-    # OpenAI — reasoning (o-series). Safe to list again now that the agent
-    # reasoning path no longer requests reasoning *summaries* by default
-    # (PR #520): the summary request is what required OpenAI org-verification
-    # and 400'd unverified orgs ("Your organization must be verified to
-    # generate reasoning summaries"). Verified-org deployments can opt
-    # summaries back in via OPENAI_REASONING_SUMMARY=1. o3-pro stays out.
-    ("o3", "o3"),
-    ("o4 Mini", "o4-mini"),
+    # The o-series (o3, o4-mini) and gpt-5 are gone: OpenAI shut them down
+    # in Oct/Dec 2026.
     # Google
     ("Gemini 3.1 Pro (Preview)", "gemini/gemini-3.1-pro-preview"),
     ("Gemini 3.8 Flash", "gemini/gemini-3.8-flash"),

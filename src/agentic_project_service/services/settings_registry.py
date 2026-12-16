@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.llm.retired_models import resolve as resolve_retired_model
 from agentic.llm.setup import BERGET_MODEL_IDS, LYCEUM_MODEL_IDS, LYCEUM_MODELS
 from flask import g, has_app_context
 from sqlalchemy import text
@@ -36,16 +37,12 @@ _LLM_MODEL_CHOICES = [
     "gpt-5.4-nano",
     "gpt-5.2",
     "gpt-5.2-pro",
-    "gpt-5",
-    "gpt-5-mini",
-    "gpt-5-nano",
     "gpt-4.1",
     "gpt-4.1-mini",
-    "gpt-4.1-nano",
-    "o3",
-    "o3-mini",
-    "o3-pro",
-    "o4-mini",
+    # OpenAI shut gpt-5, gpt-5-nano, o3 and o3-pro down on 2026-12-11, and
+    # o3-mini, o4-mini and gpt-4.1-nano on 2026-10-23. A stored setting still
+    # naming one runs as the gpt-5.4 model of its tier (powabase-agentic's
+    # retired_models).
     # Anthropic
     "claude-fable-5-1",
     "claude-opus-5-5",
@@ -461,7 +458,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Vision Analysis Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_VISION_MODEL_CHOICES,
             subcategory="llm_model",
             description="LLM model used for image analysis in web_scrape (include_images).",
@@ -550,7 +547,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="PageIndex Indexing Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for PageIndex tree building and summary generation.",
         ),
@@ -559,7 +556,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="GraphIndex Indexing Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for GraphIndex ToC building.",
         ),
@@ -568,7 +565,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="GraphIndex Enrichment Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for GraphIndex referenced_nodes enrichment.",
         ),
@@ -586,7 +583,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Full Doc Summary Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for full-document summary generation.",
         ),
@@ -604,7 +601,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Doc2JSON Extraction Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for Doc2JSON sliding-window extraction.",
         ),
@@ -1024,7 +1021,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Auto Mode Page Classifier Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_VISION_MODEL_CHOICES,
             subcategory="llm_model",
             description=(
@@ -1075,7 +1072,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="PageIndex Retrieval Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for PageIndex tree-based retrieval.",
         ),
@@ -1102,7 +1099,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Query Enrichment Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for query enrichment.",
         ),
@@ -1111,7 +1108,7 @@ def _build_registry() -> dict[str, SettingDef]:
             category=cat,
             label="Metadata Enrichment Model",
             type="str",
-            default="gpt-5-mini",
+            default="gpt-5.4-mini",
             choices=_LLM_MODEL_CHOICES,
             description="LLM model for metadata field extraction.",
         ),
@@ -1655,11 +1652,18 @@ def _resolve(key: str, defn: SettingDef, overrides: dict[str, str]) -> Any:
     raw = overrides.get(key)
     if raw is not None:
         try:
-            return _coerce(raw, defn.type)
+            return _current_model(_coerce(raw, defn.type))
         except (ValueError, TypeError):
             logger.warning("Bad stored value for %s=%r, using default", key, raw)
 
     return defn.default
+
+
+def _current_model(value: Any) -> Any:
+    """A stored model name OpenAI has shut down reads as the model it now runs
+    as (``agentic.llm.retired_models``), so it matches a picker option and is
+    what a caller is told; every other value is returned unchanged."""
+    return resolve_retired_model(value) if isinstance(value, str) else value
 
 
 def get_all_settings() -> dict:
@@ -1691,7 +1695,7 @@ def get_all_settings() -> dict:
         value = defn.default
         if raw is not None:
             try:
-                value = _coerce(raw, defn.type)
+                value = _current_model(_coerce(raw, defn.type))
             except (ValueError, TypeError):
                 pass
 

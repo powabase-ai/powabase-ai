@@ -401,7 +401,10 @@ class TestKbOptions:
         [
             ({"page_visuals": None}, None),
             ({"page_visuals": {}}, None),
-            ({"page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"}}, None),
+            ({"page_visuals": {"model": "gpt-5.4-mini", "reasoning_effort": "low"}}, None),
+            # Shut down by OpenAI on 2026-12-11; checked as gpt-5.4-mini, which
+            # it now runs as, so a KB saved with it still saves.
+            ({"page_visuals": {"model": "gpt-5-mini"}}, None),
             ({"page_visuals": {"model": "lyceum/z-ai/glm-5.3-flash"}}, None),
             (
                 {"page_visuals": {"model": "lyceum/z-ai/glm-5.3"}},

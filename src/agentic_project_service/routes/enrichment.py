@@ -24,13 +24,15 @@ logger = logging.getLogger(__name__)
 #
 # Derivation:
 #   - ~2500 tokens per item × 2 credits/1k = 5 credits flat fee
-#   - + ~50 credits llm_call for gpt-5-mini-class models at $0.0005/call × the
-#     configured markup × 100_000 (billing-adapter charge formula)
-#   - Total ~55. Round up to 60 for batch overhead + variable model pricing.
+#   - + ~150 credits llm_call for the default enrichment model, gpt-5.4-mini:
+#     about $0.0015/call (gpt-5-mini's ~$0.0005 × 3, gpt-5.4-mini's input
+#     price ratio, the larger of its two) × the configured markup × 100_000
+#     (billing-adapter charge formula)
+#   - Total ~155. Round up to 160 for batch overhead + variable model pricing.
 #
 # When bumping: re-derive the flat-fee and llm_call rates from the active
 # billing adapter's pricing tables, don't guess.
-_ENRICHMENT_PER_ITEM_MAX_CREDITS: int = 60
+_ENRICHMENT_PER_ITEM_MAX_CREDITS: int = 160
 
 # Floor when the KB is empty (no items yet) or count lookup fails.
 _ENRICHMENT_FALLBACK_ESTIMATE: int = 200

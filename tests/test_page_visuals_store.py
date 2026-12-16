@@ -236,7 +236,7 @@ class TestRunClassification:
             # settings cache is cold when the run reads its concurrency.
             {
                 "context_mode": "auto",
-                "page_visuals": {"model": "gpt-5-mini", "reasoning_effort": "low"},
+                "page_visuals": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
             },
         ],
     )

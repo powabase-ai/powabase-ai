@@ -396,15 +396,15 @@ COPILOT_TOOLS = [
                                     "Fields by strategy:\n"
                                     "  chunk_embed: strategy, chunk_size (int, default 2000), "
                                     "overlap (int, default 50), embedding_model (str, default 'text-embedding-3-small')\n"
-                                    "  page_index: strategy, model (str, default 'gpt-5-mini'), "
+                                    "  page_index: strategy, model (str, default 'gpt-5.4-mini'), "
                                     "if_add_node_summary (str, default 'yes')\n"
-                                    "  full_document: strategy, summary_model (str, default 'gpt-5-mini'), "
+                                    "  full_document: strategy, summary_model (str, default 'gpt-5.4-mini'), "
                                     "embedding_model (str, default 'text-embedding-3-small')\n"
-                                    "  graph_index: strategy, model (str, default 'gpt-5-mini'), "
-                                    "enrichment_model (str, default 'gpt-5-mini'), "
+                                    "  graph_index: strategy, model (str, default 'gpt-5.4-mini'), "
+                                    "enrichment_model (str, default 'gpt-5.4-mini'), "
                                     "embedding_model (str, default 'text-embedding-3-small'), "
                                     "if_add_node_summary (str, default 'yes')\n"
-                                    "  doc2json: strategy, extraction_model (str, default 'gpt-5-mini'), "
+                                    "  doc2json: strategy, extraction_model (str, default 'gpt-5.4-mini'), "
                                     "embedding_model (str, default 'text-embedding-3-small'), "
                                     "window_size (int, default 4000), window_overlap (int, default 200), "
                                     "use_images (bool, default false), pages_per_window (int, default 3), "
@@ -436,11 +436,11 @@ COPILOT_TOOLS = [
                                     },
                                     "model": {
                                         "type": "string",
-                                        "description": "page_index/graph_index: LLM for indexing (default 'gpt-5-mini')",
+                                        "description": "page_index/graph_index: LLM for indexing (default 'gpt-5.4-mini')",
                                     },
                                     "enrichment_model": {
                                         "type": "string",
-                                        "description": "graph_index: LLM for reference extraction (default 'gpt-5-mini')",
+                                        "description": "graph_index: LLM for reference extraction (default 'gpt-5.4-mini')",
                                     },
                                     "if_add_node_summary": {
                                         "type": "string",
@@ -448,11 +448,11 @@ COPILOT_TOOLS = [
                                     },
                                     "summary_model": {
                                         "type": "string",
-                                        "description": "full_document: LLM for summaries (default 'gpt-5-mini')",
+                                        "description": "full_document: LLM for summaries (default 'gpt-5.4-mini')",
                                     },
                                     "extraction_model": {
                                         "type": "string",
-                                        "description": "doc2json: LLM for extraction (default 'gpt-5-mini')",
+                                        "description": "doc2json: LLM for extraction (default 'gpt-5.4-mini')",
                                     },
                                     "window_size": {
                                         "type": "integer",
@@ -488,7 +488,7 @@ COPILOT_TOOLS = [
                                     "text misses\n"
                                     "  vector_weight (float 0-1, default 0.5): hybrid only, weight for vector vs keyword\n"
                                     "  ts_language (str, default 'english'): full-text search language\n"
-                                    "  retrieval_model (str): page_index only, LLM for tree search (default 'gpt-5-mini')\n"
+                                    "  retrieval_model (str): page_index only, LLM for tree search (default 'gpt-5.4-mini')\n"
                                     "  reranker (object, optional): {model, candidate_count}\n"
                                     "  query_enrichment (object, optional): {enabled, model}"
                                 ),
@@ -526,7 +526,7 @@ COPILOT_TOOLS = [
                                     },
                                     "retrieval_model": {
                                         "type": "string",
-                                        "description": "page_index only: LLM for tree search (default 'gpt-5-mini')",
+                                        "description": "page_index only: LLM for tree search (default 'gpt-5.4-mini')",
                                     },
                                     "reranker": {
                                         "type": "object",
@@ -560,7 +560,7 @@ COPILOT_TOOLS = [
                                             },
                                             "model": {
                                                 "type": "string",
-                                                "description": "LLM for enrichment (default 'gpt-5-mini')",
+                                                "description": "LLM for enrichment (default 'gpt-5.4-mini')",
                                             },
                                         },
                                     },
