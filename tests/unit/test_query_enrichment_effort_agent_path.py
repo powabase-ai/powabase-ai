@@ -99,3 +99,43 @@ def test_the_agent_path_sends_no_effort_when_none_is_configured(enrich_calls):
     _run({"method": "hybrid", "query_enrichment": {"enabled": True, "model": "m"}})
     assert len(enrich_calls) == 1
     assert enrich_calls[0].get("reasoning_effort") is None
+
+
+def test_the_run_trace_records_the_effort(enrich_calls):
+    out = _run(
+        {
+            "method": "hybrid",
+            "query_enrichment": {"enabled": True, "model": "m", "reasoning_effort": "low"},
+        }
+    )
+    assert out["query_enrichment"]["reasoning_effort"] == "low"
+    assert out["query_enrichment"]["model"] == "m"
+
+
+def test_a_knowledge_base_with_enrichment_disabled_is_skipped():
+    assert ch._should_enrich_query(
+        [{"id": KB, "retrieval_method": "hybrid"}, {"id": KB2, "retrieval_method": "hybrid"}],
+        {
+            KB: {"query_enrichment": {"enabled": False, "model": "a", "reasoning_effort": "high"}},
+            KB2: {"query_enrichment": {"enabled": True, "model": "b", "reasoning_effort": "low"}},
+        },
+        {},
+    ) == (True, "b", "low")
+
+
+def test_a_tree_search_knowledge_base_listed_first_is_skipped():
+    assert ch._should_enrich_query(
+        [{"id": KB, "retrieval_method": "tree_search"}, {"id": KB2, "retrieval_method": "hybrid"}],
+        {
+            KB: {"query_enrichment": {"enabled": True, "model": "a", "reasoning_effort": "high"}},
+            KB2: {"query_enrichment": {"enabled": True, "model": "b", "reasoning_effort": "low"}},
+        },
+        {},
+    ) == (True, "b", "low")
+
+
+@pytest.mark.parametrize("effort", [1, True, ["low"]])
+def test_an_effort_that_is_not_a_string_is_not_sent(effort):
+    assert _decide(
+        {KB: {"query_enrichment": {"enabled": True, "model": "m", "reasoning_effort": effort}}}
+    ) == (True, "m", None)
