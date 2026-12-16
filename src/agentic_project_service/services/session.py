@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from ..db import AI_SCHEMA
 from ..models.tenant import AgentRunStatus
+from .citation_registry import KIND_KB_CHUNK, CitationUnit
 from .context_handler import _resolve_image_refs
 
 logger = logging.getLogger(__name__)
@@ -35,12 +37,17 @@ def _safe_json_dumps(obj: Any, fallback: str = "null") -> str:
         return fallback
 
 
-_CITATION_MARKER_RE = re.compile(r"\s*\[\d+\]")
+_CITATION_MARKER_RE = re.compile(r"\s*\[(\d+)\]")
 
 
-def strip_citation_markers(text: str) -> str:
-    """Remove citation markers like [1], [2] from text."""
-    return _CITATION_MARKER_RE.sub("", text).strip()
+def strip_citation_markers(text: str, keep: Callable[[int], bool] | None = None) -> str:
+    """Remove citation markers like [1], [2] from text, except those whose key
+    ``keep`` accepts."""
+    if keep is None:
+        return _CITATION_MARKER_RE.sub("", text).strip()
+    return _CITATION_MARKER_RE.sub(
+        lambda m: m.group(0) if keep(int(m.group(1))) else "", text
+    ).strip()
 
 
 # =============================================================================
@@ -548,6 +555,8 @@ def load_session_history(
     db_session: Session,
     db_session_uuid: str,
     limit: int | None = None,
+    *,
+    keep_markers: Callable[[str, int], bool] | None = None,
 ) -> list[Message]:
     """Load conversation history from agent_runs for a session.
 
@@ -555,11 +564,13 @@ def load_session_history(
     message and preserves reasoning artifacts, tool_calls, and tool_call_id —
     all fields the prior dict-flatten implementation silently dropped.
 
-    Citation markers are stripped from string content; everything else passes
-    through unmodified.
+    Citation markers are stripped from string content, except those
+    ``keep_markers(run_uuid, key)`` accepts: the markers of an earlier answer
+    whose keys still name what that run cited (``keep_marker``).
+    Everything else passes through unmodified.
     """
     query = f"""
-        SELECT input_messages, output_messages
+        SELECT input_messages, output_messages, id
         FROM "{AI_SCHEMA}".agent_runs
         WHERE session_id = :session_id AND status = 'completed'
         ORDER BY created_at ASC
@@ -582,7 +593,13 @@ def load_session_history(
                 continue
             msg = Message.model_validate(raw)
             if isinstance(msg.content, str):
-                msg.content = strip_citation_markers(msg.content)
+                run_uuid = str(row[2]) if len(row) > 2 else ""
+                keep = (
+                    (lambda key, run_uuid=run_uuid: keep_markers(run_uuid, key))
+                    if keep_markers is not None
+                    else None
+                )
+                msg.content = strip_citation_markers(msg.content, keep)
             history.append(msg)
 
     return history
@@ -1429,6 +1446,74 @@ def fetch_citations_for_runs(
             payload["execution_id"] = row[16]
         citations_by_run.setdefault(run_id, []).append(payload)
     return citations_by_run
+
+
+def load_session_citation_units(
+    db_session: Session, db_session_uuid: str
+) -> tuple[dict[int, CitationUnit], dict[str, dict[int, CitationUnit]]]:
+    """The units the session's completed agent runs registered, by key, and
+    each of those runs' own units by key.
+
+    A run that continues the session numbers its own units after these, so
+    keys never repeat within a session. Runs that numbered from 1 each (every
+    run before keys carried over, and a run with pre-fetched context) share
+    low keys: a key then means what the NEWEST run holding it registered,
+    since that is the run a follow-up most likely revises. An earlier answer's
+    marker still means what it meant where that run's own unit under the key
+    is the session's (``keep_marker``).
+    """
+    run_uuids = [
+        str(row[0])
+        for row in db_session.execute(
+            text(
+                f"""
+                SELECT id FROM "{AI_SCHEMA}".agent_runs
+                WHERE session_id = :session_id AND status = 'completed'
+                ORDER BY created_at DESC
+                """
+            ),
+            {"session_id": db_session_uuid},
+        )
+    ]
+    by_run = fetch_citations_for_runs(db_session, run_uuids, include_uncited=True)
+    runs: dict[str, dict[int, CitationUnit]] = {
+        run_uuid: {
+            int(row["key"]): CitationUnit(
+                kind=row.get("kind") or KIND_KB_CHUNK,
+                tool_name=row.get("tool_name"),
+                call_id=row.get("call_id"),
+                title=row.get("title"),
+                url=row.get("url"),
+                item_id=row.get("item_id"),
+                source_id=row.get("source_id"),
+                source_name=row.get("source_name") or "",
+                knowledge_base_id=row.get("knowledge_base_id"),
+                text_excerpt=row.get("text_excerpt") or "",
+                meta=row.get("meta") or {},
+            )
+            for row in by_run.get(run_uuid, [])
+        }
+        for run_uuid in run_uuids
+    }
+    units: dict[int, CitationUnit] = {}
+    for run_uuid in run_uuids:  # newest first: the first run holding a key wins
+        for key, unit in runs[run_uuid].items():
+            units.setdefault(key, unit)
+    return units, runs
+
+
+def keep_marker(
+    units: dict[int, CitationUnit], runs: dict[str, dict[int, CitationUnit]]
+) -> Callable[[str, int], bool]:
+    """``load_session_history``'s ``keep_markers`` for a run carrying
+    ``units``: a marker in run R's answer is kept when R's own unit under
+    that key is the one the key now names."""
+
+    def keep(run_uuid: str, key: int) -> bool:
+        own = runs.get(run_uuid, {}).get(key)
+        return own is not None and own == units.get(key)
+
+    return keep
 
 
 def fetch_citations_for_run(db_session: Session, run_uuid: str) -> list[dict]:

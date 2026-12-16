@@ -94,6 +94,8 @@ from ..services.session import (
     build_messages_for_llm,
     fetch_citations_for_runs,
     get_or_create_session,
+    keep_marker,
+    load_session_citation_units,
     load_session_history,
     persist_agent_run,
     seed_session_runs,
@@ -2400,13 +2402,34 @@ def run_agent_stream(agent_id: str):
                 # One citation registry per run. Pre-fetched context is
                 # registered first: it was formatted with labels [1]..[k] in
                 # list order, so those labels stay valid and tool results
-                # continue from k+1.
+                # continue from k+1. Without it, a run that continues a
+                # session carries the units its earlier runs registered, under
+                # their keys, and numbers its own after them: the earlier
+                # answers keep their markers in the history it is given, and
+                # a revision that keeps one keeps a valid key.
                 citation_registry: CitationRegistry | None = None
                 if citations_enabled:
-                    citation_registry = CitationRegistry(on_register=event_queue.put)
-                    seed_registry_from_retrieved_context(
-                        citation_registry, retrieved_context_for_db
-                    )
+                    prefetched = [
+                        entry
+                        for entry in retrieved_context_for_db or []
+                        if isinstance(entry, dict) and entry.get("_type") != "retrieval_diagnostics"
+                    ]
+                    if prefetched or is_new_session:
+                        citation_registry = CitationRegistry(on_register=event_queue.put)
+                        seed_registry_from_retrieved_context(citation_registry, prefetched)
+                    else:
+                        carried, session_runs = load_session_citation_units(
+                            db.session, db_session_uuid
+                        )
+                        citation_registry = CitationRegistry(
+                            on_register=event_queue.put, carried=carried
+                        )
+                        if carried:
+                            session_history = load_session_history(
+                                db_session=db.session,
+                                db_session_uuid=db_session_uuid,
+                                keep_markers=keep_marker(carried, session_runs),
+                            )
 
                 def _on_engine_event(event: dict) -> None:
                     track_tool_call_id(event)
@@ -2753,9 +2776,13 @@ def run_agent_stream(agent_id: str):
                         final_content, _citation_map
                     )
                     _cited_keys = {c["key"] for c in _used}
+                    # A carried unit is stored with the earlier run that
+                    # showed it; this run stores it only if it cites it.
+                    _carried = {str(k) for k in citation_registry.carried_keys}
                     citation_rows = [
                         {**unit, "cited": unit["key"] in _cited_keys}
                         for unit in _citation_map.values()
+                        if unit["key"] not in _carried or unit["key"] in _cited_keys
                     ]
                     citations_for_run = [row for row in citation_rows if row["cited"]]
                 elif citations_enabled and final_retrieved_context:
