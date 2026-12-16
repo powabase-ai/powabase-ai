@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.1](https://github.com/powabase-ai/powabase-ai/compare/v0.23.0...v0.23.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* retry a refused storage download and re-queue indexing instead of dropping page ranges ([#160](https://github.com/powabase-ai/powabase-ai/issues/160)) ([6c98b6d](https://github.com/powabase-ai/powabase-ai/commit/6c98b6d188e9e080bc4a3fb3dd21adf5ff7ccf06))
+
 ## [0.23.0](https://github.com/powabase-ai/powabase-ai/compare/v0.22.0...v0.23.0) (2026-12-14)
 
 
