@@ -762,15 +762,15 @@ def _should_enrich_query(
     valid_kb_configs: list[dict[str, Any]],
     kb_retrieval_configs: dict[str, dict],
     kb_display: dict[str, dict[str, Any]],
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, str | None]:
     """Determine whether query enrichment should run for any KB.
 
-    Returns (should_enrich, model) where model is the first explicit
-    query_enrichment model found across KBs, or None for the default.
+    Returns (should_enrich, model, reasoning_effort) from the first KB with
+    query enrichment enabled: its ``query_enrichment.model`` (None for the
+    default) and ``query_enrichment.reasoning_effort`` (None to send none).
 
     Tree-search KBs are skipped (they use their own LLM-based selection).
     """
-    enrichment_model: str | None = None
     for kb_config in valid_kb_configs:
         kb_id = kb_config.get("id")
         retrieval_method = kb_config.get("retrieval_method")
@@ -793,11 +793,14 @@ def _should_enrich_query(
         # Check if query enrichment is explicitly enabled
         qe_cfg = db_ret_cfg.get("query_enrichment")
         if isinstance(qe_cfg, dict) and qe_cfg.get("enabled"):
-            if qe_cfg.get("model") and not enrichment_model:
-                enrichment_model = qe_cfg["model"]
-            return True, enrichment_model
+            effort = qe_cfg.get("reasoning_effort")
+            return (
+                True,
+                qe_cfg.get("model") or None,
+                effort if isinstance(effort, str) and effort else None,
+            )
 
-    return False, None
+    return False, None, None
 
 
 def _search_single_kb(
@@ -1009,7 +1012,7 @@ def execute_retrieval(
     pre_enriched_query: str | None = None
     pre_keyword_query: str | None = None
 
-    should_enrich, enrichment_model = _should_enrich_query(
+    should_enrich, enrichment_model, enrichment_effort = _should_enrich_query(
         valid_kb_configs,
         kb_retrieval_configs,
         kb_display,
@@ -1024,6 +1027,7 @@ def execute_retrieval(
             retrieval_method="hybrid",
             session_history=session_history,
             model=enrichment_model,
+            reasoning_effort=enrichment_effort,
         )
         pre_enriched_query = result["enriched_query"]
         pre_keyword_query = result["keyword_query"]
@@ -1032,6 +1036,7 @@ def execute_retrieval(
             "enriched_query": pre_enriched_query,
             "keyword_query": pre_keyword_query,
             "model": enrichment_model or QUERY_ENRICHMENT_DEFAULT_MODEL,
+            "reasoning_effort": enrichment_effort,
             "method": "llm_enrichment",
         }
         if result.get("error"):
