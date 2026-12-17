@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.3](https://github.com/powabase-ai/powabase-ai/compare/v0.23.2...v0.23.3) (2026-12-17)
+
+
+### Bug Fixes
+
+* carry a session's citation units into the runs that continue it ([#164](https://github.com/powabase-ai/powabase-ai/issues/164)) ([74d78de](https://github.com/powabase-ai/powabase-ai/commit/74d78dea9a4977e26008cc21c7adf68f04e403a8))
+
 ## [0.23.2](https://github.com/powabase-ai/powabase-ai/compare/v0.23.1...v0.23.2) (2026-12-16)
 
 
