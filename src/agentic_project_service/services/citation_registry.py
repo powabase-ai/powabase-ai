@@ -3,8 +3,15 @@
 Every unit a run can cite gets the next integer key, starting at 1. A unit is
 a knowledge-base chunk, an item inside a tool's JSON result, or a whole tool
 result. Keys are not deduplicated, so a key the model writes names exactly one
-unit of this run. The one exception is a page unit (``register_page``): one
-PDF page of one source has one key per run, however often it is shown.
+unit the run can cite. The one exception is a page unit (``register_page``):
+one PDF page of one source has one key per run, however often it is shown.
+
+A run that continues a session also starts from the units the session's
+earlier answers cited (``carried``), under the keys those answers cite them
+by, so a run that revises such an answer keeps its markers. Its own units
+are numbered after every key the session has used (``base``), and a carried
+page keeps its key. A unit shown again is a new unit with a new key, like any
+unit shown twice; a carried page is the exception.
 
 The registry is bound to the run through ``citation_registry_var``, and tool
 handlers read it when they are called. The agent loop runs concurrency-safe
@@ -22,7 +29,7 @@ from __future__ import annotations
 
 import contextvars
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -83,11 +90,30 @@ class CitationEmitter:
 class CitationRegistry:
     """Assigns run-wide citation keys. Thread-safe."""
 
-    def __init__(self, on_register: Callable[[dict[str, Any]], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_register: Callable[[dict[str, Any]], None] | None = None,
+        carried: Mapping[int, CitationUnit] | None = None,
+        base: int = 0,
+    ) -> None:
         self._lock = threading.Lock()
+        # Units an earlier run of the session cited, by their keys. They are
+        # not announced: this run did not show them.
+        self._carried: dict[int, CitationUnit] = dict(sorted((carried or {}).items()))
+        # The run's own keys follow every key the session has used.
+        self._base = max(base, max(self._carried, default=0))
         self._units: list[CitationUnit] = []
-        self._page_keys: dict[tuple[str | None, int], int] = {}
+        self._page_keys: dict[tuple[str | None, int], int] = {
+            (unit.source_id, unit.meta["page"]): key
+            for key, unit in self._carried.items()
+            if _is_page_unit(unit)
+        }
         self._on_register = on_register
+
+    @property
+    def carried_keys(self) -> frozenset[int]:
+        """The keys of the units carried over from the session's earlier runs."""
+        return frozenset(self._carried)
 
     def register(self, unit: CitationUnit) -> int:
         return self.register_many([unit])[0]
@@ -111,7 +137,7 @@ class CitationRegistry:
             if existing is not None:
                 return existing
             self._units.append(unit)
-            key = len(self._units)
+            key = self._base + len(self._units)
             self._page_keys[pair] = key
         self._announce([(key, unit)])
         return key
@@ -127,7 +153,7 @@ class CitationRegistry:
         """
         batch = [_with_emitter(unit) for unit in units]
         with self._lock:
-            first = len(self._units) + 1
+            first = self._base + len(self._units) + 1
             self._units.extend(batch)
         keys = list(range(first, first + len(batch)))
         self._announce(zip(keys, batch))
@@ -154,17 +180,20 @@ class CitationRegistry:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._units)
+            return len(self._carried) + len(self._units)
 
     def citation_map(self) -> dict[str, dict[str, Any]]:
-        """Every registered unit, keyed "1", "2", ... like ``build_citation_map``.
+        """Every unit the run can cite, carried ones first, keyed "1", "2", ...
+        like ``build_citation_map``.
 
         A unit registered by an orchestration's sub-agent also carries
         ``agent_id``, ``agent_name`` and ``execution_id``; an agent run's
         units do not have these keys.
         """
         with self._lock:
-            units = list(self._units)
+            numbered = list(self._carried.items()) + [
+                (self._base + i, unit) for i, unit in enumerate(self._units, start=1)
+            ]
         return {
             str(key): {
                 "key": str(key),
@@ -181,7 +210,7 @@ class CitationRegistry:
                 "meta": unit.meta,
                 **(unit.emitter.as_fields() if unit.emitter is not None else {}),
             }
-            for key, unit in enumerate(units, start=1)
+            for key, unit in numbered
         }
 
 
@@ -194,6 +223,19 @@ current_tool_call_id_var: contextvars.ContextVar[str | None] = contextvars.Conte
 citation_emitter_var: contextvars.ContextVar[CitationEmitter | None] = contextvars.ContextVar(
     "citation_emitter", default=None
 )
+
+
+def _is_page_unit(unit: CitationUnit) -> bool:
+    """A unit ``register_page`` made: one PDF page of one source."""
+    meta = unit.meta or {}
+    page = meta.get("page")
+    return (
+        unit.kind == KIND_KB_CHUNK
+        and unit.source_id is not None
+        and meta.get("citation_granularity") == "page"
+        and isinstance(page, int)
+        and not isinstance(page, bool)
+    )
 
 
 def _with_emitter(unit: CitationUnit) -> CitationUnit:

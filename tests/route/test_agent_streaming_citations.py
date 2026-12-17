@@ -437,3 +437,388 @@ def test_a_page_marker_resolves_to_that_one_page(
         (1, False, "kb_chunk", page_kb_agent["kb_id"]),
         (2, True, "kb_chunk", page_kb_agent["kb_id"]),
     ]
+
+
+def _assistant_texts(messages) -> list[str]:
+    out = []
+    for m in messages:
+        role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
+        content = m.get("content") if isinstance(m, dict) else getattr(m, "content", None)
+        if role == "assistant" and isinstance(content, str):
+            out.append(content)
+    return out
+
+
+def test_a_run_continuing_a_session_keeps_the_sessions_keys(
+    client, mock_auth, test_agent, fake_mcp, auth_headers, mocker
+):
+    """A follow-up run (a revision of a draft) sees the draft's markers, may
+    keep them, and its own units are numbered after them."""
+    _add_mcp_server(client, auth_headers, test_agent["id"], MAPPING)
+    seen = {}
+
+    def first_run(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "mcp__docs__search_items", "call_s", {"q": "a"})
+        tools["mcp__docs__search_items"].execute({"q": "a"}, context)
+        _tool_call(context, "mcp__docs__lookup", "call_l", {})
+        tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="A is first [1]. Plain [3].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=first_run)
+    first = _stream(client, auth_headers, test_agent["id"], citations_enabled=True)
+    session_id = _events(first, "start")[0]["session_id"]
+
+    def revision(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        _tool_call(context, "mcp__docs__lookup", "call_l2", {})
+        seen["lookup"] = tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="A is first [1]. Plain [3]. Again [4]. Gone [9].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=revision)
+    second = _stream(
+        client, auth_headers, test_agent["id"], citations_enabled=True, session_id=session_id
+    )
+
+    assert seen["history"] == ["A is first [1]. Plain [3]."]
+    assert seen["lookup"] == "[4] Plain answer text."
+    assert [e["key"] for e in _events(second, "citation_registered")] == [4]
+    [complete] = _events(second, "complete")
+    assert complete["content"] == "A is first [1]. Plain [3]. Again [4]. Gone ."
+    assert [(c["key"], c["call_id"]) for c in complete["citations"]] == [
+        ("1", "call_s"),
+        ("3", "call_l"),
+        ("4", "call_l2"),
+    ]
+    assert complete["citations"][0]["meta"] == {"name": "Item A", "link": "https://example.org/a"}
+    # The carried units the revision did not cite are the first run's alone.
+    run_id = _events(second, "start")[0]["run_id"]
+    assert [(key, cited) for key, cited, _, _ in _rows(run_id)] == [
+        (1, True),
+        (3, True),
+        (4, True),
+    ]
+
+
+def test_a_run_with_prefetched_context_numbers_from_one_as_before(
+    client, kb_agent, fake_retrieval, auth_headers, mocker
+):
+    """Pre-fetched context is labelled [1]..[k] before the run starts, so such
+    a run cannot continue the session's numbering: it restarts at 1, and the
+    earlier markers, which would now be ambiguous, are stripped from history."""
+    seen = {}
+
+    def first_run(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_a", {"query": "alpha"})
+        tools["knowledge_search"].execute({"query": "alpha"}, context)
+        return _make_fake_agent_output(content="Alpha [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=first_run)
+    first = _stream(client, auth_headers, kb_agent["agent_id"], citations_enabled=True)
+    session_id = _events(first, "start")[0]["session_id"]
+
+    def second_run(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        return _make_fake_agent_output(content="Seed [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=second_run)
+    second = _stream(
+        client,
+        auth_headers,
+        kb_agent["agent_id"],
+        citations_enabled=True,
+        session_id=session_id,
+        context_items=[{"text": "Seed fact."}],
+    )
+
+    assert seen["history"] == ["Alpha."]
+    [complete] = _events(second, "complete")
+    [seed] = complete["citations"]
+    assert (seed["key"], seed["text_excerpt"]) == ("1", "Seed fact.")
+
+
+def test_after_a_restarted_run_each_earlier_marker_keeps_only_its_own_key(
+    client, kb_agent, fake_retrieval, auth_headers, mocker
+):
+    """Two earlier runs both numbered from 1 (one had pre-fetched context, as
+    every run did before keys carried over). A key means what the NEWEST run
+    holding it registered; an older run's marker on that key is stripped from
+    history, its markers on other keys stay."""
+    seen = {}
+
+    def first_run(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_a", {"query": "alpha"})
+        tools["knowledge_search"].execute({"query": "alpha"}, context)
+        return _make_fake_agent_output(content="Alpha [1] and [2].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=first_run)
+    first = _stream(client, auth_headers, kb_agent["agent_id"], citations_enabled=True)
+    session_id = _events(first, "start")[0]["session_id"]
+
+    mocker.patch(
+        "agentic.agent.agent.Agent.run",
+        side_effect=lambda *a, **k: _make_fake_agent_output(content="Seed [1]."),
+    )
+    _stream(
+        client,
+        auth_headers,
+        kb_agent["agent_id"],
+        citations_enabled=True,
+        session_id=session_id,
+        context_items=[{"text": "Seed fact."}],
+    )
+
+    def third_run(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        _tool_call(context, "knowledge_search", "call_c", {"query": "gamma"})
+        seen["search"] = tools["knowledge_search"].execute({"query": "gamma"}, context)
+        return _make_fake_agent_output(content="Seed [1], alpha [2], gamma [3].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=third_run)
+    third = _stream(
+        client, auth_headers, kb_agent["agent_id"], citations_enabled=True, session_id=session_id
+    )
+
+    assert seen["history"] == ["Alpha and [2].", "Seed [1]."]
+    assert "[3]" in seen["search"] and "[4]" in seen["search"]
+    [complete] = _events(third, "complete")
+    seed, alpha, gamma = complete["citations"]
+    assert (seed["key"], seed["text_excerpt"]) == ("1", "Seed fact.")
+    assert (alpha["key"], alpha["item_id"]) == ("2", _chunk_id("alpha", 2))
+    assert (gamma["key"], gamma["item_id"]) == ("3", _chunk_id("gamma", 1))
+
+
+def test_a_marker_two_runs_share_stays_in_both_answers(
+    client, mock_auth, test_agent, fake_mcp, auth_headers, mocker
+):
+    """Once keys carry over, a revision that cites a draft's key stores the
+    same unit under it: the third run's history keeps that marker in the
+    draft and in the revision."""
+    _add_mcp_server(client, auth_headers, test_agent["id"], MAPPING)
+    seen = {}
+
+    def draft(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "mcp__docs__search_items", "call_s", {"q": "a"})
+        tools["mcp__docs__search_items"].execute({"q": "a"}, context)
+        return _make_fake_agent_output(content="A [1]. B [2].")
+
+    def revision(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "mcp__docs__lookup", "call_l", {})
+        tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="A [1]. Plain [3].")
+
+    def follow_up(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        return _make_fake_agent_output(content="As said [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=draft)
+    session_id = _events(
+        _stream(client, auth_headers, test_agent["id"], citations_enabled=True), "start"
+    )[0]["session_id"]
+    for fake in (revision, follow_up):
+        mocker.patch("agentic.agent.agent.Agent.run", side_effect=fake)
+        last = _stream(
+            client, auth_headers, test_agent["id"], citations_enabled=True, session_id=session_id
+        )
+
+    assert seen["history"] == ["A [1]. B [2].", "A [1]. Plain [3]."]
+    [complete] = _events(last, "complete")
+    [cite] = complete["citations"]
+    assert (cite["key"], cite["call_id"]) == ("1", "call_s")
+
+
+def test_a_key_no_answer_cited_is_not_carried(
+    client, mock_auth, test_agent, fake_mcp, auth_headers, mocker
+):
+    """Only cited units carry. A run with pre-fetched context that registers
+    keys 1..4 and cites [1] takes key 1 alone: the draft's [2] and [3] stay
+    in history, and a stray [4] (a seed nobody cited) is stripped."""
+    _add_mcp_server(client, auth_headers, test_agent["id"], MAPPING)
+    seen = {}
+
+    def draft(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "mcp__docs__search_items", "call_s", {"q": "a"})
+        tools["mcp__docs__search_items"].execute({"q": "a"}, context)
+        _tool_call(context, "mcp__docs__lookup", "call_l", {})
+        tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="B [2]. Plain [3].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=draft)
+    session_id = _events(
+        _stream(client, auth_headers, test_agent["id"], citations_enabled=True), "start"
+    )[0]["session_id"]
+
+    mocker.patch(
+        "agentic.agent.agent.Agent.run",
+        side_effect=lambda *a, **k: _make_fake_agent_output(content="Seed [1]."),
+    )
+    _stream(
+        client,
+        auth_headers,
+        test_agent["id"],
+        citations_enabled=True,
+        session_id=session_id,
+        context_items=[{"text": f"Seed {n}."} for n in range(1, 5)],
+    )
+
+    def follow_up(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        _tool_call(context, "mcp__docs__lookup", "call_l2", {})
+        seen["lookup"] = tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="Seed [1]. B [2]. Plain [3]. Stray [4].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=follow_up)
+    last = _stream(
+        client, auth_headers, test_agent["id"], citations_enabled=True, session_id=session_id
+    )
+
+    assert seen["history"] == ["B [2]. Plain [3].", "Seed [1]."]
+    assert seen["lookup"] == "[5] Plain answer text."
+    [complete] = _events(last, "complete")
+    assert complete["content"] == "Seed [1]. B [2]. Plain [3]. Stray ."
+    assert [(c["key"], c["call_id"]) for c in complete["citations"]] == [
+        ("1", None),
+        ("2", "call_s"),
+        ("3", "call_l"),
+    ]
+    assert complete["citations"][0]["text_excerpt"] == "Seed 1."
+    assert complete["citations"][1]["title"] == "Item B"
+
+
+def test_a_run_with_a_context_override_numbers_from_one(
+    client, mock_auth, test_agent, fake_mcp, auth_headers, mocker
+):
+    _add_mcp_server(client, auth_headers, test_agent["id"], MAPPING)
+    seen = {}
+
+    def draft(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "mcp__docs__lookup", "call_l", {})
+        tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="Plain [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=draft)
+    session_id = _events(
+        _stream(client, auth_headers, test_agent["id"], citations_enabled=True), "start"
+    )[0]["session_id"]
+
+    def overridden(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        _tool_call(context, "mcp__docs__lookup", "call_l2", {})
+        seen["lookup"] = tools["mcp__docs__lookup"].execute({}, context)
+        return _make_fake_agent_output(content="Again [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=overridden)
+    _stream(
+        client,
+        auth_headers,
+        test_agent["id"],
+        citations_enabled=True,
+        session_id=session_id,
+        context_override="[1] The caller's own labelled context.",
+    )
+
+    assert seen["history"] == ["Plain."]
+    assert seen["lookup"] == "[1] Plain answer text."
+
+
+def test_a_knowledge_base_prefetch_on_a_continuing_session_numbers_from_one(
+    client, kb_agent, fake_retrieval, auth_headers, mocker
+):
+    seen = {}
+
+    def draft(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_a", {"query": "alpha"})
+        tools["knowledge_search"].execute({"query": "alpha"}, context)
+        return _make_fake_agent_output(content="Alpha [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=draft)
+    session_id = _events(
+        _stream(client, auth_headers, kb_agent["agent_id"], citations_enabled=True), "start"
+    )[0]["session_id"]
+
+    def prefetch(db_session, query, knowledge_base_configs, **kwargs):
+        handler_id = str(uuid.uuid5(_NS, "handler-prefetch"))
+        db_session.execute(
+            text(
+                'INSERT INTO "ai".context_handlers (id, query, knowledge_base_configs) '
+                "VALUES (:id, :q, '[]') ON CONFLICT (id) DO NOTHING"
+            ),
+            {"id": handler_id, "q": query},
+        )
+        item = {"id": _chunk_id("seed", 1), "text": "Seed fact.", "meta": {}}
+        return handler_id, {
+            "formatted_context": "[1] Seed fact.",
+            "retrieved_context": [item],
+            "errors": [],
+        }
+
+    mocker.patch("agentic_project_service.routes.agents.create_and_execute", side_effect=prefetch)
+
+    def second(messages, *, context=None, tools=None, **kwargs):
+        seen["history"] = _assistant_texts(messages)
+        return _make_fake_agent_output(content="Seed [1].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=second)
+    resp = _stream(
+        client,
+        auth_headers,
+        kb_agent["agent_id"],
+        citations_enabled=True,
+        session_id=session_id,
+        knowledge_bases=[{"id": kb_agent["kb_id"]}],
+    )
+
+    assert seen["history"] == ["Alpha."]
+    [complete] = _events(resp, "complete")
+    [seed] = complete["citations"]
+    assert (seed["key"], seed["text_excerpt"]) == ("1", "Seed fact.")
+
+
+def test_a_cited_page_keeps_its_key_in_the_next_run(
+    client, page_kb_agent, fake_page_search, auth_headers, mocker
+):
+    """The draft cited page 4 as [2]. Re-shown in the revision it keeps [2],
+    unannounced, and is stored again only because the revision cites it; page
+    3, shown but never cited, comes back under a new key."""
+    seen = {}
+    # A stored unit keeps its source only if the source exists.
+    db.session.execute(
+        text(
+            'INSERT INTO "ai".sources (id, name, file_type, storage_path, extraction_status) '
+            "VALUES (:id, 'contract.pdf', 'application/pdf', 'sources/contract.pdf', 'extracted') "
+            "ON CONFLICT (id) DO NOTHING"
+        ),
+        {"id": _PAGE_SOURCE},
+    )
+    db.session.commit()
+
+    def draft(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_p", {"query": "price"})
+        tools["knowledge_search"].execute({"query": "price"}, context)
+        return _make_fake_agent_output(content="The price is fixed [2].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=draft)
+    session_id = _events(
+        _stream(client, auth_headers, page_kb_agent["agent_id"], citations_enabled=True), "start"
+    )[0]["session_id"]
+
+    def revision(messages, *, context=None, tools=None, **kwargs):
+        _tool_call(context, "knowledge_search", "call_q", {"query": "price again"})
+        seen["search"] = tools["knowledge_search"].execute({"query": "price again"}, context)
+        return _make_fake_agent_output(content="Still fixed [2].")
+
+    mocker.patch("agentic.agent.agent.Agent.run", side_effect=revision)
+    resp = _stream(
+        client,
+        auth_headers,
+        page_kb_agent["agent_id"],
+        citations_enabled=True,
+        session_id=session_id,
+    )
+
+    assert "[3] contract.pdf, PDF page 3" in seen["search"]
+    assert "[2] contract.pdf, PDF page 4" in seen["search"]
+    assert [(e["key"], e["page"]) for e in _events(resp, "citation_registered")] == [(3, 3)]
+    [complete] = _events(resp, "complete")
+    assert [(c["key"], c["meta"]["page"]) for c in complete["citations"]] == [("2", 4)]
+    run_id = _events(resp, "start")[0]["run_id"]
+    assert [(key, cited) for key, cited, _, _ in _rows(run_id)] == [(2, True), (3, False)]

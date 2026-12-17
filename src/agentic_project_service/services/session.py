@@ -10,6 +10,8 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from ..db import AI_SCHEMA
 from ..models.tenant import AgentRunStatus
+from .citation_registry import KIND_KB_CHUNK, CitationUnit
 from .context_handler import _resolve_image_refs
 
 logger = logging.getLogger(__name__)
@@ -35,12 +38,17 @@ def _safe_json_dumps(obj: Any, fallback: str = "null") -> str:
         return fallback
 
 
-_CITATION_MARKER_RE = re.compile(r"\s*\[\d+\]")
+_CITATION_MARKER_RE = re.compile(r"\s*\[(\d+)\]")
 
 
-def strip_citation_markers(text: str) -> str:
-    """Remove citation markers like [1], [2] from text."""
-    return _CITATION_MARKER_RE.sub("", text).strip()
+def strip_citation_markers(text: str, keep: Callable[[int], bool] | None = None) -> str:
+    """Remove citation markers like [1], [2] from text, except those whose key
+    ``keep`` accepts."""
+    if keep is None:
+        return _CITATION_MARKER_RE.sub("", text).strip()
+    return _CITATION_MARKER_RE.sub(
+        lambda m: m.group(0) if keep(int(m.group(1))) else "", text
+    ).strip()
 
 
 # =============================================================================
@@ -548,6 +556,8 @@ def load_session_history(
     db_session: Session,
     db_session_uuid: str,
     limit: int | None = None,
+    *,
+    keep_markers: Callable[[str, int], bool] | None = None,
 ) -> list[Message]:
     """Load conversation history from agent_runs for a session.
 
@@ -555,11 +565,13 @@ def load_session_history(
     message and preserves reasoning artifacts, tool_calls, and tool_call_id —
     all fields the prior dict-flatten implementation silently dropped.
 
-    Citation markers are stripped from string content; everything else passes
-    through unmodified.
+    Citation markers are stripped from string content, except those
+    ``keep_markers(run_uuid, key)`` accepts: the markers of an earlier answer
+    whose keys still name what that run cited (``keep_marker``).
+    Everything else passes through unmodified.
     """
     query = f"""
-        SELECT input_messages, output_messages
+        SELECT input_messages, output_messages, id
         FROM "{AI_SCHEMA}".agent_runs
         WHERE session_id = :session_id AND status = 'completed'
         ORDER BY created_at ASC
@@ -582,7 +594,13 @@ def load_session_history(
                 continue
             msg = Message.model_validate(raw)
             if isinstance(msg.content, str):
-                msg.content = strip_citation_markers(msg.content)
+                run_uuid = str(row[2])
+                keep = (
+                    (lambda key, run_uuid=run_uuid: keep_markers(run_uuid, key))
+                    if keep_markers is not None
+                    else None
+                )
+                msg.content = strip_citation_markers(msg.content, keep)
             history.append(msg)
 
     return history
@@ -1429,6 +1447,126 @@ def fetch_citations_for_runs(
             payload["execution_id"] = row[16]
         citations_by_run.setdefault(run_id, []).append(payload)
     return citations_by_run
+
+
+# Keys of a session that carries its citation units grow across its runs,
+# and ``message_citations.citation_key`` is a SMALLINT (32767). Past this a
+# run numbers from 1 again instead of carrying, leaving a whole run's worth
+# of keys below the column's limit; the newest-run-wins rule then applies
+# as it does to every run that numbered from 1.
+CARRY_KEY_LIMIT = 16_000
+
+
+@dataclass(frozen=True)
+class SessionCitations:
+    """What a run continuing a session carries.
+
+    ``units``: the cited units of the session's completed runs, by key, a
+    key naming what the NEWEST run citing it cited. ``runs``: each of those
+    runs' own cited units by key. ``base``: the highest key any of them
+    registered, cited or not, after which the run numbers its own units.
+    """
+
+    units: dict[int, CitationUnit] = field(default_factory=dict)
+    runs: dict[str, dict[int, CitationUnit]] = field(default_factory=dict)
+    base: int = 0
+
+
+def _unit_from_row(row: dict) -> CitationUnit:
+    return CitationUnit(
+        kind=row.get("kind") or KIND_KB_CHUNK,
+        tool_name=row.get("tool_name"),
+        call_id=row.get("call_id"),
+        title=row.get("title"),
+        url=row.get("url"),
+        item_id=row.get("item_id"),
+        source_id=row.get("source_id"),
+        source_name=row.get("source_name") or "",
+        knowledge_base_id=row.get("knowledge_base_id"),
+        text_excerpt=row.get("text_excerpt") or "",
+        meta=row.get("meta") or {},
+    )
+
+
+def carry_cited_units(
+    run_uuids: list[str], cited_by_run: dict[str, list[dict]], max_key: int
+) -> SessionCitations:
+    """``SessionCitations`` from the session's completed runs, newest first,
+    their cited citation rows, and the highest key they registered.
+
+    Only cited units are carried. The next run sees earlier answers, not the
+    tool results behind them, so a key no answer cited is one the model never
+    saw: carrying it would make a stray marker a citation, and would let a
+    run that merely registered a key take it from the answer that cited it.
+    A cited unit is carried with its ``call_id`` and ``tool_name``: those of
+    the run that showed it.
+    """
+    if max_key >= CARRY_KEY_LIMIT:
+        return SessionCitations()
+    runs: dict[str, dict[int, CitationUnit]] = {}
+    for run_uuid in run_uuids:
+        own: dict[int, CitationUnit] = {}
+        for row in cited_by_run.get(run_uuid, []):
+            try:
+                own[int(row["key"])] = _unit_from_row(row)
+            except (KeyError, TypeError, ValueError):
+                logger.warning(
+                    "Not carrying citation %r of run %s: not a unit", row.get("key"), run_uuid
+                )
+        runs[run_uuid] = own
+    units: dict[int, CitationUnit] = {}
+    for run_uuid in run_uuids:  # newest first: the newest run citing a key wins
+        for key, unit in runs[run_uuid].items():
+            units.setdefault(key, unit)
+    return SessionCitations(units=units, runs=runs, base=max_key)
+
+
+def load_session_citation_units(db_session: Session, db_session_uuid: str) -> SessionCitations:
+    """``carry_cited_units`` for the session's completed agent runs.
+
+    A run that continues the session numbers its own units after ``base``,
+    so its keys repeat none of the session's (two runs of one session running
+    at once still number from the same base; the newer then owns the keys).
+    """
+    run_uuids = [
+        str(row[0])
+        for row in db_session.execute(
+            text(
+                f"""
+                SELECT id FROM "{AI_SCHEMA}".agent_runs
+                WHERE session_id = :session_id AND status = 'completed'
+                ORDER BY created_at DESC
+                """
+            ),
+            {"session_id": db_session_uuid},
+        )
+    ]
+    if not run_uuids:
+        return SessionCitations()
+    max_key = (
+        db_session.execute(
+            text(
+                f'SELECT MAX(citation_key) FROM "{AI_SCHEMA}".message_citations '
+                "WHERE run_id IN :run_ids"
+            ).bindparams(bindparam("run_ids", expanding=True)),
+            {"run_ids": run_uuids},
+        ).scalar()
+        or 0
+    )
+    cited = fetch_citations_for_runs(db_session, run_uuids)
+    return carry_cited_units(run_uuids, cited, int(max_key))
+
+
+def keep_marker(session: SessionCitations) -> Callable[[str, int], bool]:
+    """``load_session_history``'s ``keep_markers`` for a run carrying
+    ``session``: a marker in run R's answer is kept when the unit R cited
+    under that key is the one the key now names."""
+
+    def keep(run_uuid: str, key: int) -> bool:
+        own = session.runs.get(run_uuid, {}).get(key)
+        return own is not None and own == session.units.get(key)
+
+    return keep
 
 
 def fetch_citations_for_run(db_session: Session, run_uuid: str) -> list[dict]:

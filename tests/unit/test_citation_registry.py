@@ -82,6 +82,67 @@ class TestKeys:
         }
 
 
+class TestCarriedUnits:
+    """A run that continues a session carries the units its earlier runs
+    registered, under the keys the model saw them by."""
+
+    def _carried(self):
+        return {
+            1: _unit(title="a"),
+            2: _unit(title="b"),
+            5: CitationUnit(
+                kind="kb_chunk", source_id="s1", meta={"page": 3, "citation_granularity": "page"}
+            ),
+        }
+
+    def test_new_keys_continue_after_the_sessions_highest_key(self):
+        # Keys an earlier run registered but never cited are not carried, and
+        # are not reused either.
+        registry = CitationRegistry(carried=self._carried(), base=9)
+        assert registry.register(_unit(title="new")) == 10
+
+    def test_a_carried_item_that_merely_has_a_page_field_is_no_page_unit(self):
+        carried = {3: CitationUnit(kind="tool_item", source_id="s1", meta={"page": 2})}
+        registry = CitationRegistry(carried=carried)
+        page = CitationUnit(kind="kb_chunk", source_id="s1", meta={"page": 2})
+        assert registry.register_page(page) == 4
+
+    def test_new_keys_continue_after_the_highest_carried_key(self):
+        registry = CitationRegistry(carried=self._carried())
+        assert registry.register(_unit(title="new")) == 6
+        assert registry.register_many([_unit(), _unit()]) == [7, 8]
+
+    def test_the_map_holds_the_carried_units_under_their_keys(self):
+        registry = CitationRegistry(carried=self._carried())
+        registry.register(_unit(title="new"))
+        citation_map = registry.citation_map()
+        assert list(citation_map) == ["1", "2", "5", "6"]
+        assert [citation_map[k]["title"] for k in ("1", "2", "6")] == ["a", "b", "new"]
+        assert citation_map["5"]["key"] == "5"
+        assert registry.carried_keys == frozenset({1, 2, 5})
+        assert len(registry) == 4
+
+    def test_carried_units_are_not_announced(self):
+        events = []
+        registry = CitationRegistry(on_register=events.append, carried=self._carried())
+        registry.register(_unit(title="new"))
+        assert [e["key"] for e in events] == [6]
+
+    def test_a_carried_page_keeps_its_key(self):
+        events = []
+        registry = CitationRegistry(on_register=events.append, carried=self._carried())
+        page = CitationUnit(kind="kb_chunk", source_id="s1", meta={"page": 3})
+        assert registry.register_page(page) == 5
+        other = CitationUnit(kind="kb_chunk", source_id="s1", meta={"page": 4})
+        assert registry.register_page(other) == 6
+        assert [e["key"] for e in events] == [6]
+
+    def test_without_carried_units_nothing_changes(self):
+        registry = CitationRegistry(carried={})
+        assert registry.register(_unit()) == 1
+        assert registry.carried_keys == frozenset()
+
+
 class TestEvents:
     def test_each_key_is_announced(self):
         events: list[dict] = []
