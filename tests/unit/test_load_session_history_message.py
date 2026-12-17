@@ -6,13 +6,17 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from agentic.agent.message import AnthropicReasoning, Message
+
 from agentic_project_service.services.session import load_session_history
 
 
 def _mock_session_with_run_messages(input_messages_lists, output_messages_lists):
     """Build a MagicMock db_session whose execute() returns rows with the given
     input_messages/output_messages JSONB arrays."""
-    rows = list(zip(input_messages_lists, output_messages_lists))
+    rows = [
+        (inp, out, f"run-{n}")
+        for n, (inp, out) in enumerate(zip(input_messages_lists, output_messages_lists))
+    ]
     cursor = MagicMock()
     cursor.__iter__ = lambda self: iter(rows)
     db_session = MagicMock()

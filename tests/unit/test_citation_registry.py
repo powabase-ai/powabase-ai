@@ -90,8 +90,22 @@ class TestCarriedUnits:
         return {
             1: _unit(title="a"),
             2: _unit(title="b"),
-            5: CitationUnit(kind="kb_chunk", source_id="s1", meta={"page": 3}),
+            5: CitationUnit(
+                kind="kb_chunk", source_id="s1", meta={"page": 3, "citation_granularity": "page"}
+            ),
         }
+
+    def test_new_keys_continue_after_the_sessions_highest_key(self):
+        # Keys an earlier run registered but never cited are not carried, and
+        # are not reused either.
+        registry = CitationRegistry(carried=self._carried(), base=9)
+        assert registry.register(_unit(title="new")) == 10
+
+    def test_a_carried_item_that_merely_has_a_page_field_is_no_page_unit(self):
+        carried = {3: CitationUnit(kind="tool_item", source_id="s1", meta={"page": 2})}
+        registry = CitationRegistry(carried=carried)
+        page = CitationUnit(kind="kb_chunk", source_id="s1", meta={"page": 2})
+        assert registry.register_page(page) == 4
 
     def test_new_keys_continue_after_the_highest_carried_key(self):
         registry = CitationRegistry(carried=self._carried())
