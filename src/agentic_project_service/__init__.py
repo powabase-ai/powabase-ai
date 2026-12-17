@@ -5,4 +5,4 @@ Handles sources, knowledge bases, agents, and background processing
 for a single project's Supabase instance.
 """
 
-__version__ = "0.23.2"
+__version__ = "0.23.3"
