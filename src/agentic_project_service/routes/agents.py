@@ -2048,6 +2048,9 @@ def run_agent_stream(agent_id: str):
     - `chunk`: Content chunk as it streams
     - `citation_registered`: a citable unit received a run-wide key
       ({key, kind, tool_name, title, url}); runs with tools and citations_enabled only.
+      A run continuing a session also accepts the keys of units its earlier
+      answers cited; those are not announced, and reach the client with
+      `complete` (their `call_id`/`tool_name` are the earlier run's).
       Not ordered by key across concurrent tool calls, and no seq/ts
     - `complete`: Final response with metadata
     - `error`: Error information if something fails
@@ -2402,11 +2405,14 @@ def run_agent_stream(agent_id: str):
                 # One citation registry per run. Pre-fetched context is
                 # registered first: it was formatted with labels [1]..[k] in
                 # list order, so those labels stay valid and tool results
-                # continue from k+1. Without it, a run that continues a
-                # session carries the units its earlier runs registered, under
-                # their keys, and numbers its own after them: the earlier
-                # answers keep their markers in the history it is given, and
-                # a revision that keeps one keeps a valid key.
+                # continue from k+1. A caller's context_override may carry
+                # labels of its own and counts as pre-fetched. Without either,
+                # a run that continues a session carries the units its earlier
+                # answers cited, under their keys, and numbers its own after
+                # every key the session has used: the earlier answers keep
+                # their markers in the history it is given, and a revision
+                # that keeps one keeps a valid key. Carried units are not
+                # announced as citation_registered; they arrive with complete.
                 citation_registry: CitationRegistry | None = None
                 if citations_enabled:
                     prefetched = [
@@ -2414,21 +2420,21 @@ def run_agent_stream(agent_id: str):
                         for entry in retrieved_context_for_db or []
                         if isinstance(entry, dict) and entry.get("_type") != "retrieval_diagnostics"
                     ]
-                    if prefetched or is_new_session:
+                    if prefetched or is_new_session or data.get("context_override"):
                         citation_registry = CitationRegistry(on_register=event_queue.put)
                         seed_registry_from_retrieved_context(citation_registry, prefetched)
                     else:
-                        carried, session_runs = load_session_citation_units(
-                            db.session, db_session_uuid
-                        )
+                        session_citations = load_session_citation_units(db.session, db_session_uuid)
                         citation_registry = CitationRegistry(
-                            on_register=event_queue.put, carried=carried
+                            on_register=event_queue.put,
+                            carried=session_citations.units,
+                            base=session_citations.base,
                         )
-                        if carried:
+                        if session_citations.units:
                             session_history = load_session_history(
                                 db_session=db.session,
                                 db_session_uuid=db_session_uuid,
-                                keep_markers=keep_marker(carried, session_runs),
+                                keep_markers=keep_marker(session_citations),
                             )
 
                 def _on_engine_event(event: dict) -> None:
@@ -2764,10 +2770,13 @@ def run_agent_stream(agent_id: str):
 
                 # Citations. Units reach the registry through the platform's own
                 # tool handlers (knowledge_search, MCP) and pre-fetched context,
-                # numbered as the model saw them. Every unit is persisted; the
+                # numbered as the model saw them. Every unit the run showed is
+                # persisted, and a carried one only if this answer cites it; the
                 # answer's markers decide which are flagged cited. A run whose
                 # retrieved context arrived any other way keeps the merged
-                # numbering below.
+                # numbering below. ``len`` counts carried units, so a
+                # continuing run that registered nothing itself still parses
+                # against them here.
                 citations_for_run: list[dict] = []
                 citation_rows: list[dict] = []
                 if citation_registry is not None and len(citation_registry):
@@ -2836,7 +2845,13 @@ def run_agent_stream(agent_id: str):
                         persist_citations(db.session, run_id, citation_rows)
                         db.session.commit()
                     except Exception:
-                        logger.exception("Could not store citations for run %s", run_id)
+                        # The next run of the session numbers after the keys
+                        # stored, so it may reuse this run's: say which session.
+                        logger.exception(
+                            "Could not store citations for run %s (session %s)",
+                            run_id,
+                            actual_session_id,
+                        )
                         db.session.rollback()
 
                 # Billing: post the agent_run dispatch fee on success only.

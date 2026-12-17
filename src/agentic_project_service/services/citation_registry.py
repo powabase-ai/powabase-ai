@@ -3,14 +3,15 @@
 Every unit a run can cite gets the next integer key, starting at 1. A unit is
 a knowledge-base chunk, an item inside a tool's JSON result, or a whole tool
 result. Keys are not deduplicated, so a key the model writes names exactly one
-unit of this run. The one exception is a page unit (``register_page``): one
-PDF page of one source has one key per run, however often it is shown.
+unit the run can cite. The one exception is a page unit (``register_page``):
+one PDF page of one source has one key per run, however often it is shown.
 
-A run that continues a session starts from the units the session's earlier
-runs registered (``carried``), under the keys those runs gave them: the
-earlier answers in the conversation cite them by those keys, and a run that
-revises such an answer keeps its markers. The run's own units are numbered
-after the highest carried key, and a carried page keeps its key.
+A run that continues a session also starts from the units the session's
+earlier answers cited (``carried``), under the keys those answers cite them
+by, so a run that revises such an answer keeps its markers. Its own units
+are numbered after every key the session has used (``base``), and a carried
+page keeps its key. A unit shown again is a new unit with a new key, like any
+unit shown twice; a carried page is the exception.
 
 The registry is bound to the run through ``citation_registry_var``, and tool
 handlers read it when they are called. The agent loop runs concurrency-safe
@@ -93,17 +94,19 @@ class CitationRegistry:
         self,
         on_register: Callable[[dict[str, Any]], None] | None = None,
         carried: Mapping[int, CitationUnit] | None = None,
+        base: int = 0,
     ) -> None:
         self._lock = threading.Lock()
-        # Units an earlier run of the session registered, by their keys. They
-        # are not announced: this run did not show them.
+        # Units an earlier run of the session cited, by their keys. They are
+        # not announced: this run did not show them.
         self._carried: dict[int, CitationUnit] = dict(sorted((carried or {}).items()))
-        self._base = max(self._carried, default=0)
+        # The run's own keys follow every key the session has used.
+        self._base = max(base, max(self._carried, default=0))
         self._units: list[CitationUnit] = []
         self._page_keys: dict[tuple[str | None, int], int] = {
-            (unit.source_id, page): key
+            (unit.source_id, unit.meta["page"]): key
             for key, unit in self._carried.items()
-            if isinstance(page := (unit.meta or {}).get("page"), int) and not isinstance(page, bool)
+            if _is_page_unit(unit)
         }
         self._on_register = on_register
 
@@ -220,6 +223,19 @@ current_tool_call_id_var: contextvars.ContextVar[str | None] = contextvars.Conte
 citation_emitter_var: contextvars.ContextVar[CitationEmitter | None] = contextvars.ContextVar(
     "citation_emitter", default=None
 )
+
+
+def _is_page_unit(unit: CitationUnit) -> bool:
+    """A unit ``register_page`` made: one PDF page of one source."""
+    meta = unit.meta or {}
+    page = meta.get("page")
+    return (
+        unit.kind == KIND_KB_CHUNK
+        and unit.source_id is not None
+        and meta.get("citation_granularity") == "page"
+        and isinstance(page, int)
+        and not isinstance(page, bool)
+    )
 
 
 def _with_emitter(unit: CitationUnit) -> CitationUnit:
