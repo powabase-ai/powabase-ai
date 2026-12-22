@@ -23,6 +23,7 @@ from agentic.llm.routing import maybe_route_through_responses, reasoning_call_kw
 
 from . import billing_port as billing
 from .llm_call import with_llm_key
+from .run_provider_keys import redact, reraise_caller_key_rejection
 from .run_context import (
     get_run_id,
     new_request_id,
@@ -163,9 +164,12 @@ def enrich_query(
         return result
 
     except Exception as e:
+        # A run on its caller's keys fails on a rejected key (no fallback).
+        reraise_caller_key_rejection(e)
         logger.exception("Query enrichment failed, falling back to original query")
         return {
             "enriched_query": query,
             "keyword_query": query,
-            "error": f"Query enrichment failed: {e}",
+            # Stored with the run (input_messages): never a key.
+            "error": redact(f"Query enrichment failed: {e}"),
         }

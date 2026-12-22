@@ -510,9 +510,9 @@ def save_graph(workflow_id: str):
 
 @workflows_bp.route("/<workflow_id>/execute", methods=["POST"])
 @require_service_role
+@refuses_run_provider_keys
 @admit_run
 @rate_limit_executions
-@refuses_run_provider_keys
 def execute_workflow(workflow_id: str):
     """Execute a workflow synchronously and return the result."""
     data = request.get_json() or {}
@@ -703,9 +703,9 @@ def execute_workflow(workflow_id: str):
 
 @workflows_bp.route("/<workflow_id>/execute/stream", methods=["POST"])
 @require_service_role
+@refuses_run_provider_keys
 @admit_run
 @rate_limit_executions
-@refuses_run_provider_keys
 def execute_workflow_stream(workflow_id: str):
     """Execute a workflow with streaming (SSE)."""
     data = request.get_json() or {}

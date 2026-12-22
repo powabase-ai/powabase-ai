@@ -807,7 +807,7 @@ def persist_agent_run(
             "completed_at": completed_at,
             "created_at": created_at or now,
             "steps": steps,
-            "events": redact(_safe_json_dumps(events, "[]")) if events else None,
+            "events": _safe_json_dumps(redact(events), "[]") if events else None,
             "reasoning_steps": _safe_json_dumps(reasoning_steps, "[]") if reasoning_steps else None,
             "parent_orchestration_run_id": parent_orchestration_run_id,
             "parent_workflow_execution_id": parent_workflow_execution_id,
@@ -1026,7 +1026,7 @@ def update_agent_run(
         params["steps"] = steps
     if events is not None:
         updates.append("events = CAST(:events AS jsonb)")
-        params["events"] = redact(_safe_json_dumps(events, "[]"))
+        params["events"] = _safe_json_dumps(redact(events), "[]")
     if tool_calls is not None:
         tc = _summarize_tool_calls(tool_calls)
         updates.append("tool_call_count = :tool_call_count")

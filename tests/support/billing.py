@@ -25,6 +25,9 @@ _caller_key_providers: contextvars.ContextVar[frozenset[str]] = contextvars.Cont
 
 
 class RecordingBillingAdapter:
+    # Meters runs on their caller's keys (billing_port.supports_caller_keys).
+    SUPPORTS_CALLER_KEYS = True
+
     def __init__(
         self,
         *,

@@ -46,8 +46,15 @@ def check_model_available(model: str) -> None:
 
     from .ai_provider_keys_resolver import _BYOK_PROVIDER_ALIAS
 
-    if scoped_key_for_model(model) is not None:
-        return
+    from agentic.llm.provider_keys import ProviderKeyScopeError
+
+    try:
+        if scoped_key_for_model(model) is not None:
+            return
+    except ProviderKeyScopeError as exc:
+        # A Vertex model in a run that names google: it would run on cloud
+        # credentials, not the caller's key.
+        abort(400, description=str(exc))
 
     try:
         _, provider, _, _ = litellm.get_llm_provider(model)

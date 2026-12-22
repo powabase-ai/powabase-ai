@@ -81,7 +81,7 @@ requires-dist = [
     { name = "openai", specifier = ">=1.0.0" },
     { name = "pglast", specifier = ">=8.4" },
     { name = "pgvector", specifier = ">=0.3.0" },
-    { name = "powabase-agentic", extras = ["rerankers"], git = "https://github.com/powabase-ai/agentic?rev=4e68b564072a4e763965a5cdd45019266279f96a" },
+    { name = "powabase-agentic", extras = ["rerankers"], git = "https://github.com/powabase-ai/agentic?rev=0f242ddd3b1b76029435159df1ed6ac676741e37" },
     { name = "prometheus-client", specifier = ">=0.20" },
     { name = "prometheus-flask-exporter", specifier = ">=0.23.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1.0" },
@@ -2455,7 +2455,7 @@ wheels = [
 [[package]]
 name = "powabase-agentic"
 version = "0.12.1"
-source = { git = "https://github.com/powabase-ai/agentic?rev=4e68b564072a4e763965a5cdd45019266279f96a#4e68b564072a4e763965a5cdd45019266279f96a" }
+source = { git = "https://github.com/powabase-ai/agentic?rev=0f242ddd3b1b76029435159df1ed6ac676741e37#0f242ddd3b1b76029435159df1ed6ac676741e37" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "httpx" },

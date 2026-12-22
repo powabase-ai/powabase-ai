@@ -145,4 +145,4 @@ asyncio_mode = "strict"
 
 # Temporary, until powabase-ai/agentic#71 is released: see the dependency above.
 [tool.uv.sources]
-powabase-agentic = { git = "https://github.com/powabase-ai/agentic", rev = "4e68b564072a4e763965a5cdd45019266279f96a" }
+powabase-agentic = { git = "https://github.com/powabase-ai/agentic", rev = "0f242ddd3b1b76029435159df1ed6ac676741e37" }

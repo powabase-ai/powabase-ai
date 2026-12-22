@@ -46,7 +46,12 @@ from ..services import billing_port as billing
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
-from ..services.run_provider_keys import accepts_run_provider_keys, in_run_key_scope
+from ..services.run_provider_keys import (
+    accepts_run_provider_keys,
+    caller_key_rejected,
+    in_run_key_scope,
+    reraise_caller_key_rejection,
+)
 from ..services import stream_pump
 from ..services.run_context import (
     reset_run_id,
@@ -1820,6 +1825,8 @@ def run_agent(agent_id: str):
                 context_handler_id = handler_id
                 query_enrichment = retrieval_result.get("query_enrichment")
             except Exception as e:
+                # A run on its caller's keys fails on a rejected key (no fallback).
+                reraise_caller_key_rejection(e)
                 logger.warning("Failed to retrieve RAG context for agent %s: %s", agent_id, e)
                 db.session.rollback()
                 rag_warning = f"Failed to retrieve knowledge base context: {e}. The agent responded without document context."
@@ -2022,6 +2029,15 @@ def run_agent(agent_id: str):
         except Exception:
             logger.exception("Failed to persist failed run")
 
+        if caller_key_rejected(e):
+            # The caller's own key was refused by its provider: not a fault here.
+            return jsonify(
+                {
+                    "error": f"Agent run failed: {e}",
+                    "code": "provider_key_rejected",
+                    "run_id": run_id,
+                }
+            ), 400
         error_msg = f"Agent run failed: {e}. If this persists, verify that referenced knowledge bases and sources still exist in the ai schema."
         return jsonify({"error": error_msg, "run_id": run_id}), 500
     finally:
@@ -2309,6 +2325,8 @@ def run_agent_stream(agent_id: str):
                     context_handler_id = handler_id
                     query_enrichment = retrieval_result.get("query_enrichment")
                 except Exception as e:
+                    # A run on its caller's keys fails on a rejected key.
+                    reraise_caller_key_rejection(e)
                     logger.warning(f"Failed to retrieve RAG context: {e}")
                     db.session.rollback()
 
@@ -3360,6 +3378,15 @@ def run_agent_stream(agent_id: str):
                     completed_at=datetime.now(UTC),
                     events=events_for_db,
                 )
+                # A run that failed before its row was written (knowledge-base
+                # retrieval refused on the caller's key, say) updated nothing:
+                # write it below instead.
+                persisted = db.session.execute(
+                    text(f'SELECT 1 FROM "{AI_SCHEMA}".agent_runs WHERE run_id = :rid'),
+                    {"rid": run_id},
+                ).first()
+                if persisted is None:
+                    raise LookupError(f"run {run_id} was not persisted yet")
                 db.session.commit()
             except Exception:
                 logger.exception("Failed to update run %s to failed", run_id)

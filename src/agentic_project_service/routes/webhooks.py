@@ -18,6 +18,7 @@ from ..db import db, AI_SCHEMA
 from ..services import billing_port as billing
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run
+from ..services.run_provider_keys import refuses_run_provider_keys
 from ..services.run_context import (
     reset_run_id,
     set_run_id,
@@ -46,6 +47,7 @@ webhooks_bp = Blueprint("webhooks", __name__, url_prefix="/api/webhooks")
 
 
 @webhooks_bp.route("/<webhook_id>", methods=["POST"])
+@refuses_run_provider_keys
 def trigger_webhook(webhook_id: str):
     """Trigger a workflow via webhook.
 

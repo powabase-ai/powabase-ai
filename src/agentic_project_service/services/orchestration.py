@@ -485,7 +485,7 @@ def update_orchestration_run(
         params["content"] = content
     if events is not None:
         updates.append("events = CAST(:events AS jsonb)")
-        params["events"] = redact(json.dumps(events))
+        params["events"] = json.dumps(redact(events))
     if usage is not None:
         tokens = _unpack_usage(usage)
         updates.append("prompt_tokens = :prompt_tokens")

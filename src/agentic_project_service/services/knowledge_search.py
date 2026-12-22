@@ -50,6 +50,8 @@ from ..strategies.graph_defaults import (
 from agentic.knowledge.retrieval import TreeSearchAlgorithm, apply_source_limits
 from agentic.llm.provider_keys import scoped_key_for_model
 
+from .run_provider_keys import reraise_caller_key_rejection
+
 logger = logging.getLogger(__name__)
 
 
@@ -391,7 +393,9 @@ def _apply_reranking(
     all results, and returns the top `final_top_k` items.
 
     On any failure, logs an error and falls back to the original results
-    truncated to `final_top_k` (search never breaks due to reranker issues).
+    truncated to `final_top_k` (search never breaks due to reranker issues),
+    except in a run on its caller's keys whose key the provider rejected:
+    that fails the run (services/run_provider_keys).
 
     Args:
         query: The search query (may be enriched/reformulated).
@@ -476,7 +480,9 @@ def _apply_reranking(
         )
         return reranked_items
 
-    except Exception:
+    except Exception as e:
+        # A run on its caller's keys fails on a rejected key (no fallback).
+        reraise_caller_key_rejection(e)
         logger.exception(
             f"Reranking failed with model '{model}', falling back to original ordering"
         )

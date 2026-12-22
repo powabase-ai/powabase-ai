@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from ..db import AI_SCHEMA
 from .settings_registry import get_setting
+from .run_provider_keys import redact, reraise_caller_key_rejection
 from ..models.tenant import ContextHandlerStatus
 from .knowledge_search import (
     CITATION_GRANULARITIES,
@@ -1070,11 +1071,14 @@ def execute_retrieval(
         """Accumulate a single KB search outcome into shared result lists."""
         kb_id = outcome["kb_id"]
         if outcome["error"] is not None:
+            # A run on its caller's keys fails on a rejected key (no fallback).
+            reraise_caller_key_rejection(outcome["error"])
             errors.append(
                 {
                     "type": "kb_retrieval_error",
                     "knowledge_base_id": kb_id,
-                    "message": str(outcome["error"]),
+                    # Stored in ai.context_handlers.errors: never a key.
+                    "message": redact(str(outcome["error"])),
                     "error_type": type(outcome["error"]).__name__,
                     "timestamp": datetime.now(UTC).isoformat(),
                 }
@@ -1574,12 +1578,13 @@ async def execute_retrieval_async(
             per_kb_methods[kb_id] = method
             all_items.extend(results)
         except Exception as e:
+            reraise_caller_key_rejection(e)
             _log_retrieval_error(kb_id, e)
             errors.append(
                 {
                     "type": "kb_retrieval_error",
                     "knowledge_base_id": kb_id,
-                    "message": str(e),
+                    "message": redact(str(e)),
                     "error_type": type(e).__name__,
                     "timestamp": datetime.now(UTC).isoformat(),
                 }

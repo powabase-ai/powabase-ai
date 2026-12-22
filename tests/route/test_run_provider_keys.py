@@ -363,3 +363,359 @@ class TestOrchestrationRunUsesTheCallersKey:
             f"/api/orchestrations/runs/{orch_row.run_id}", headers=auth_headers
         ).get_json()
         assert got["caller_key_providers"] == ["openai"]
+
+
+# ----------------------------------------------------------------------------
+# More of the run: strategies, knowledge bases, disconnects, status codes,
+# the migration.
+
+
+@pytest.mark.parametrize("strategy", ["sequential", "parallel"])
+def test_sequential_and_parallel_orchestrations_carry_the_callers_key(
+    client, app, mock_auth, auth_headers, project_key, monkeypatch, strategy
+):
+    agent_ids = [_create_agent(app, "Alpha"), _create_agent(app, "Beta")]
+    orch_id = _create_orchestration(app, strategy, agent_ids)
+    model = _Model()
+    monkeypatch.setattr(litellm, "completion", model)
+    marker = f"orch-{strategy}-{uuid.uuid4()}"
+
+    resp = client.post(
+        f"/api/orchestrations/{orch_id}/run/stream",
+        json={"message": marker, "provider_keys": {"openai": RUN_KEY}},
+        headers=auth_headers,
+        buffered=True,
+    )
+
+    assert resp.status_code == 200
+    # Both agents, and for parallel the merging agent, which has no key of its own.
+    assert len(model.keys) == (3 if strategy == "parallel" else 2)
+    assert set(model.keys) == {RUN_KEY}
+    assert RUN_KEY not in resp.get_data(as_text=True)
+    assert RUN_KEY not in _everything_the_run_stored(app)
+
+
+class _EmbeddingWire:
+    """Answers litellm's embedding requests (at httpx) and records their key."""
+
+    def __init__(self, status=200):
+        self.keys: list[str | None] = []
+        self.status = status
+
+    def __enter__(self):
+        from unittest.mock import patch
+
+        import httpx
+
+        def send(client, request, *args, **kwargs):
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": []}, request=request)
+            auth = request.headers.get("authorization", "")
+            self.keys.append(auth[7:] if auth.lower().startswith("bearer ") else None)
+            if self.status != 200:
+                return httpx.Response(
+                    self.status,
+                    json={"error": {"message": f"Incorrect API key provided: {auth[7:]}"}},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.01] * 1536}],
+                    "model": "text-embedding-3-small",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+                request=request,
+            )
+
+        self._patch = patch.object(httpx.Client, "send", send)
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patch.stop()
+
+
+@pytest.fixture
+def kb_with_a_chunk(app, test_knowledge_base, test_source):
+    """A knowledge base with one chunk, so a search reaches the query embedding."""
+    with app.app_context():
+        db.session.execute(
+            text(
+                'INSERT INTO "ai".chunks (knowledge_base_id, source_id, text, chunk_index) '
+                "VALUES (:kb, :src, 'the refund policy is 30 days', 0)"
+            ),
+            {"kb": test_knowledge_base["id"], "src": test_source["id"]},
+        )
+        db.session.commit()
+    return test_knowledge_base
+
+
+class TestRunWithAKnowledgeBase:
+    def test_the_query_embedding_carries_the_callers_key(
+        self,
+        client,
+        app,
+        mock_auth,
+        auth_headers,
+        project_key,
+        monkeypatch,
+        plain_agent_id,
+        kb_with_a_chunk,
+    ):
+        model = _Model()
+        monkeypatch.setattr(litellm, "completion", model)
+        marker = f"kb-{uuid.uuid4()}"
+        with _EmbeddingWire() as embeddings:
+            resp = _stream_agent(
+                client,
+                plain_agent_id,
+                auth_headers,
+                {
+                    "message": marker,
+                    "knowledge_bases": [{"id": kb_with_a_chunk["id"]}],
+                    "provider_keys": {"openai": RUN_KEY},
+                },
+            )
+        assert resp.status_code == 200
+        assert embeddings.keys and set(embeddings.keys) == {RUN_KEY}
+        assert set(model.keys) == {RUN_KEY}
+        assert _agent_run_row(app, marker).status == "completed"
+        assert RUN_KEY not in _everything_the_run_stored(app)
+
+    def test_a_rejected_key_on_retrieval_fails_the_run(
+        self,
+        client,
+        app,
+        mock_auth,
+        auth_headers,
+        project_key,
+        monkeypatch,
+        plain_agent_id,
+        kb_with_a_chunk,
+    ):
+        model = _Model()
+        monkeypatch.setattr(litellm, "completion", model)
+        marker = f"kb-rejected-{uuid.uuid4()}"
+        with _EmbeddingWire(status=401) as embeddings:
+            resp = _stream_agent(
+                client,
+                plain_agent_id,
+                auth_headers,
+                {
+                    "message": marker,
+                    "knowledge_bases": [{"id": kb_with_a_chunk["id"]}],
+                    "provider_keys": {"openai": RUN_KEY},
+                },
+            )
+        assert resp.status_code == 200
+        assert embeddings.keys and set(embeddings.keys) == {RUN_KEY}
+        # The agent did not answer without its documents.
+        assert model.keys == []
+        row = _agent_run_row(app, marker)
+        assert row.status == "failed"
+        assert RUN_KEY not in (row.error or "")
+        assert RUN_KEY not in resp.get_data(as_text=True)
+        assert RUN_KEY not in _everything_the_run_stored(app)
+
+
+def _delta(content):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    return ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=content))])
+
+
+def _wait_for_status(app, marker, statuses, timeout=15.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = _agent_run_row(app, marker)
+        if row is not None and row.status in statuses:
+            return row
+        time.sleep(0.1)
+    return _agent_run_row(app, marker)
+
+
+class TestClientDisconnect:
+    def _disconnect_mid_stream(self, client, agent_id, auth_headers, marker):
+        """Read until the model's first content arrives, then go away."""
+        resp = client.post(
+            f"/api/agents/{agent_id}/run/stream",
+            json={"message": marker, "provider_keys": {"openai": RUN_KEY}},
+            headers=auth_headers,
+            buffered=False,
+        )
+        assert resp.status_code == 200
+        for chunk in resp.response:
+            if b"first " in chunk:
+                break
+        resp.close()  # the client went away
+
+    def test_the_run_finishes_on_the_callers_key_after_a_disconnect(
+        self,
+        client,
+        app,
+        mock_auth,
+        auth_headers,
+        project_key,
+        recording_billing,
+        monkeypatch,
+        plain_agent_id,
+    ):
+        import threading
+
+        release = threading.Event()
+
+        def slow(kwargs):
+            def chunks():
+                yield _delta("first ")
+                release.wait(5)
+                yield from stream(["the answer is 42."])
+
+            return chunks()
+
+        model = _Model(respond=slow)
+        monkeypatch.setattr(litellm, "completion", model)
+        marker = f"disconnect-{uuid.uuid4()}"
+
+        self._disconnect_mid_stream(client, plain_agent_id, auth_headers, marker)
+        release.set()
+        row = _wait_for_status(app, marker, {"completed", "failed"})
+
+        assert row is not None and row.status == "completed", row
+        with app.app_context():
+            content = db.session.execute(
+                text('SELECT content FROM "ai".agent_runs WHERE run_id = :r'), {"r": row.run_id}
+            ).scalar()
+        assert content == "first the answer is 42."
+        assert set(model.keys) == {RUN_KEY}
+        assert row.caller_key_providers == ["openai"]
+        [charge] = [c for c in recording_billing.charges if c["action"] == "agent_run"]
+        assert charge["metadata"]["caller_key_providers"] == ["openai"]
+
+    def test_an_error_after_a_disconnect_is_stored_redacted(
+        self, client, app, mock_auth, auth_headers, project_key, monkeypatch, plain_agent_id
+    ):
+        import threading
+
+        release = threading.Event()
+
+        def breaks(kwargs):
+            key = kwargs.get("api_key")
+
+            def chunks():
+                yield _delta("first ")
+                release.wait(5)
+                raise RuntimeError(f"upstream refused {key}")
+
+            return chunks()
+
+        monkeypatch.setattr(litellm, "completion", _Model(respond=breaks))
+        marker = f"disconnect-error-{uuid.uuid4()}"
+
+        self._disconnect_mid_stream(client, plain_agent_id, auth_headers, marker)
+        release.set()
+        row = _wait_for_status(app, marker, {"completed", "failed"})
+
+        assert row is not None and row.status == "failed", row
+        assert "upstream refused [REDACTED]" in (row.error or "")
+        assert RUN_KEY not in (row.error or "")
+        assert RUN_KEY not in _everything_the_run_stored(app)
+
+
+class TestStatusCodes:
+    def test_an_orchestration_refuses_an_end_users_keys(
+        self, client, app, mock_user_auth, auth_headers
+    ):
+        orch_id = _create_orchestration(app, "supervisor", [_create_agent(app, "Alpha")])
+        resp = client.post(
+            f"/api/orchestrations/{orch_id}/run/stream",
+            json={"message": "hi", "provider_keys": {"openai": RUN_KEY}},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 403
+        assert resp.get_json() == {
+            "error": "provider_keys may only be set with the project's service role key",
+            "code": "provider_keys_forbidden",
+        }
+
+    @pytest.mark.parametrize("route", ["agent_stream", "agent_run", "orchestration"])
+    def test_a_billing_adapter_that_cannot_meter_caller_keys_answers_501(
+        self, client, app, mock_auth, auth_headers, react_agent_id, route
+    ):
+        from agentic_project_service.services import billing_port
+
+        class Charging:
+            def charge(self, **_):
+                return billing_port.ChargeOutcome(charged=True)
+
+            def check_balance(self, **_):
+                return None
+
+        billing_port.set_billing_adapter(Charging())
+        if route == "orchestration":
+            orch_id = _create_orchestration(app, "supervisor", [_create_agent(app, "Alpha")])
+            path = f"/api/orchestrations/{orch_id}/run/stream"
+        else:
+            path = f"/api/agents/{react_agent_id}/run" + (
+                "/stream" if route == "agent_stream" else ""
+            )
+        marker = f"unsupported-{uuid.uuid4()}"
+        resp = client.post(
+            path,
+            json={"message": marker, "provider_keys": {"openai": RUN_KEY}},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 501
+        assert resp.get_json()["code"] == "provider_keys_unsupported"
+        assert _agent_run_row(app, marker) is None
+
+    @pytest.mark.parametrize("suffix", ["/execute", "/execute/stream"])
+    def test_workflow_routes_refuse_keys(self, client, mock_auth, auth_headers, suffix):
+        resp = client.post(
+            f"/api/workflows/{uuid.uuid4()}{suffix}",
+            json={"variables": {}, "provider_keys": {"openai": RUN_KEY}},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["code"] == "provider_keys_not_supported_here"
+
+    def test_the_webhook_route_refuses_keys_and_stores_nothing(self, client, app):
+        resp = client.post(
+            f"/api/webhooks/{uuid.uuid4()}",
+            json={"provider_keys": {"openai": RUN_KEY}},
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["code"] == "provider_keys_not_supported_here"
+        assert RUN_KEY not in _rows_text(app, "workflow_executions", "true", {})
+
+
+def test_migration_0037_downgrades_and_upgrades(app):
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from tests.support.citation_schema import load_migration
+
+    migration = load_migration("0037")
+
+    def columns(conn):
+        return {
+            (r[0], r[1])
+            for r in conn.execute(
+                text(
+                    "SELECT table_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = 'ai' AND column_name = 'caller_key_providers'"
+                )
+            )
+        }
+
+    with app.app_context(), db.engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.downgrade()
+        assert columns(conn) == set()
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            migration.upgrade()  # idempotent
+        assert columns(conn) == {("agent_runs", "jsonb"), ("orchestration_runs", "jsonb")}

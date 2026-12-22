@@ -67,6 +67,11 @@ class NoopBillingAdapter:
     """Ships in the OSS build. Every method is inert: no charge, never 402/503,
     no metering, no BYOK context. BYOK-only self-host needs none of it."""
 
+    # It charges nothing, so a run on its caller's keys is metered correctly.
+    # Declared per class (see supports_caller_keys): a subclass that charges
+    # must declare it again itself.
+    SUPPORTS_CALLER_KEYS = True
+
     def charge(self, **_kw) -> ChargeOutcome:
         return ChargeOutcome(charged=False)
 
@@ -151,20 +156,34 @@ def supports_caller_keys() -> bool:
     """Whether the registered adapter can meter a run whose model calls use
     provider keys the run's caller supplied (services/run_provider_keys).
 
-    An adapter can if it implements the optional ``caller_keys_scope``
-    (the no-op adapter does: it charges nothing). Without it, an adapter would
-    charge such a run's model calls as if the platform had paid for them, so
-    the routes refuse ``provider_keys`` instead."""
-    return callable(getattr(_adapter, "caller_keys_scope", None))
+    An adapter can only if its own class declares ``SUPPORTS_CALLER_KEYS =
+    True`` and implements ``caller_keys_scope``. The flag is read from the
+    class's own namespace, not inherited, so a subclass of the no-op adapter
+    (or a mock) that charges does not pass by accident. Without it, an adapter
+    would charge such a run's model calls as if the platform had paid for
+    them, so the routes refuse ``provider_keys`` (501) instead."""
+    declared = type(_adapter).__dict__.get("SUPPORTS_CALLER_KEYS") is True
+    return declared and callable(getattr(_adapter, "caller_keys_scope", None))
 
 
 def caller_keys_scope(providers: frozenset[str]) -> AbstractContextManager[None]:
     """Tell the adapter that, inside this block, every model call to one of
-    ``providers`` (project key provider names: openai, google, ...) is made
-    with a key the run's caller supplied, so the caller, not the platform,
-    pays the provider for it. The adapter treats those calls as it treats a
-    project's own keys. Optional on an adapter: one without it gets a no-op
-    here, and ``supports_caller_keys`` is False for it."""
+    ``providers`` is made with a key the run's caller supplied, so the caller,
+    not the platform, pays the provider for it. The adapter treats those calls
+    as it treats a project's own keys.
+
+    ``providers`` uses the run-key vocabulary (services/run_provider_keys
+    RUN_KEY_PROVIDERS): openai, anthropic, google, openrouter, berget, lyceum,
+    cohere, voyage. ``google`` means Google AI Studio (``gemini/...``) only:
+    Vertex AI models are refused in such a run before anything is sent, so no
+    Vertex call is ever caller-paid. A call an adapter sees as ``vertex_ai``
+    inside the block is a ``gemini/...`` call whose prefix litellm stripped at
+    callback time, and is the caller's.
+
+    Only charges posted through ``charge()`` get ``caller_key_providers`` in
+    their metadata automatically; rows an adapter writes itself (a litellm
+    callback) carry it only if the adapter adds it. Optional on an adapter:
+    one without it gets a no-op here, and ``supports_caller_keys`` is False."""
     scope = getattr(_adapter, "caller_keys_scope", None)
     if not callable(scope):
         return contextlib.nullcontext()

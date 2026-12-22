@@ -6,36 +6,49 @@ provider is then made with the caller's key instead of the project's key or
 the platform's key: the agent's (and every sub-agent's and the supervisor's)
 chat completions, their fallback model and compaction calls, and, at query
 time, query enrichment, query embeddings, reranking and tree search. A
-provider the map does not name keeps the project's key as before.
+provider the map does not name keeps the key it has today. ``google`` covers
+Gemini (``gemini/...``) models; a Vertex AI model is refused in a run that
+names ``google`` (Vertex authenticates with cloud credentials, not a key).
 
-There is no fallback for a named provider. A rejected or exhausted caller key
-fails the call (and so usually the run) with the provider's error; the
-project's key for that provider is never tried.
+There is no fallback for a named provider. A key the provider rejects fails
+the run: on the model call itself, and on retrieval too (reranking, query
+enrichment, tree search, knowledge-base search), which otherwise degrade
+quietly. The project's key for that provider is never tried, and an agent on a
+named provider does not move to a fallback model of a provider the map does
+not name.
 
 The keys are write-only and memory-only. They are taken out of the request
 body as soon as they are read, held in an ``agentic.llm.ProviderKeys``
-(no key in its repr, cannot be pickled), never written to a row, a log line,
-an event or a response, and redacted from error texts and tool results. A
-run row records only which providers the caller supplied a key for
-(``caller_key_providers``), and every charge posted inside the run carries
-the same list in its metadata.
+(immutable, no key in its repr, cannot be pickled), never written to a row, a
+log line, an event or a response, and redacted (this run's keys only, in JSON
+values, never in serialized text) from errors, events, tool results and
+responses. A run row records only which providers the caller supplied a key
+for (``caller_key_providers``), and every charge posted inside the run through
+the billing port carries the same list in its metadata.
 
 The scope is a ContextVar: it follows the run into the threads the routes
 start with ``contextvars.copy_context().run``. A thread that may outlive the
-request re-enters it with :func:`in_run_key_scope`, so the keys stay
-registered for redaction for as long as the run uses them.
+request re-enters it with :func:`in_run_key_scope`; a streamed response is
+produced with the scope opened around each step and closed between steps, so
+a server thread never keeps the keys past a step of the run.
 """
 
 from __future__ import annotations
 
 import functools
+import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from agentic.agent.errors import is_key_rejection
 from agentic.llm import ProviderKeys, provider_keys_scope
-from agentic.llm.provider_keys import current_provider_keys, redact, scoped_key_for_model
+from agentic.llm.provider_keys import (
+    current_provider_keys,
+    redact,
+    scoped_key_for_model,
+)
 
 from . import billing_port as billing
 from .provider_validator import key_format_error
@@ -45,9 +58,11 @@ __all__ = [
     "RUN_KEY_PROVIDERS",
     "accepts_run_provider_keys",
     "caller_key_providers",
+    "caller_key_rejected",
     "in_run_key_scope",
     "redact",
     "refuses_run_provider_keys",
+    "reraise_caller_key_rejection",
     "run_key_scope",
     "scoped_key_for_model",
     "take_run_provider_keys",
@@ -63,15 +78,18 @@ RUN_KEY_PROVIDERS = frozenset(
     {"openai", "anthropic", "google", "openrouter", "berget", "lyceum", "cohere", "voyage"}
 )
 
-# No provider issues keys this short or this long; anything outside is a
-# value pasted by mistake, refused before it reaches a provider.
-MIN_KEY_LENGTH = 8
+# No provider issues keys shorter than this or without both letters and
+# digits; anything else is a value pasted by mistake, and a short one would
+# also make redaction replace ordinary text.
+MIN_KEY_LENGTH = 20
 MAX_KEY_LENGTH = 1024
 
-# Operator switch (pod env, not a project setting a tenant could change):
-# refuse provider keys on a request that reached the edge over plain HTTP, as
-# the X-Forwarded-Proto header the proxy in front of the service sets says.
+# Operator switch (pod env, not a project setting a tenant could change). On
+# (1, true, yes or on, any case), provider keys are accepted only on a request
+# the proxy in front of the service marks X-Forwarded-Proto: https; a request
+# without the header, or with any other value, is refused.
 REQUIRE_HTTPS_ENV = "RUN_PROVIDER_KEYS_REQUIRE_HTTPS"
+_SWITCH_ON = ("1", "true", "yes", "on")
 
 
 class RunKeyRequestError(Exception):
@@ -92,9 +110,9 @@ def _refuse(message: str, status: int = 400, code: str = "invalid_provider_keys"
     raise RunKeyRequestError(status, message, code)
 
 
-def _forwarded_over_http(headers: Any) -> bool:
+def _forwarded_over_https(headers: Any) -> bool:
     proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-    return proto == "http"
+    return proto == "https"
 
 
 def take_run_provider_keys(
@@ -109,11 +127,14 @@ def take_run_provider_keys(
       backend, which calls with the service role key;
     * the billing adapter of this deployment cannot meter a run on a caller's
       key (501), so such a run would be charged as if the platform paid;
-    * ``RUN_PROVIDER_KEYS_REQUIRE_HTTPS`` is on and the request reached the
-      proxy over plain HTTP (400);
-    * it is not an object of 1 to ``len(RUN_KEY_PROVIDERS)`` known providers,
-      each with a string key of plain ASCII without ``"`` or ``\\``, 8 to
-      1024 characters (400).
+    * ``RUN_PROVIDER_KEYS_REQUIRE_HTTPS`` is on and the request is not marked
+      ``X-Forwarded-Proto: https`` (400);
+    * it is not an object of 1 to ``len(RUN_KEY_PROVIDERS)`` known providers
+      (case-insensitive, each once), each with a string key of printable ASCII
+      without whitespace, ``"`` or ``\\``, 20 to 1024 characters, holding
+      letters and digits; surrounding whitespace is stripped (400).
+
+    The checks run in that order, so a 403 or 501 says nothing about the keys.
 
     ``null`` and ``{}`` count as absent.
     """
@@ -136,8 +157,8 @@ def take_run_provider_keys(
         )
     if (
         headers is not None
-        and os.environ.get(REQUIRE_HTTPS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
-        and _forwarded_over_http(headers)
+        and os.environ.get(REQUIRE_HTTPS_ENV, "").strip().lower() in _SWITCH_ON
+        and not _forwarded_over_https(headers)
     ):
         _refuse("provider_keys may only be sent over HTTPS", code="provider_keys_require_https")
     if not isinstance(raw, dict):
@@ -164,10 +185,15 @@ def take_run_provider_keys(
             _refuse(f"provider_keys.{name}: {format_error}")
         if '"' in key or "\\" in key:
             # No provider's keys hold them, and JSON escapes them, so a key
-            # with one would slip past the redaction of stored JSON.
+            # with one would slip past the redaction of serialized text.
             _refuse(f'provider_keys.{name} must not contain " or \\')
+        if not any(c.isalpha() for c in key) or not any(c.isdigit() for c in key):
+            _refuse(f"provider_keys.{name} must hold letters and digits")
         cleaned[name] = key
-    return ProviderKeys(cleaned)
+    try:
+        return ProviderKeys(cleaned)
+    except ValueError as exc:  # agentic's own checks; its messages quote no key
+        _refuse(f"provider_keys: {exc}")
 
 
 def caller_key_providers() -> list[str] | None:
@@ -187,8 +213,25 @@ def run_key_scope(keys: ProviderKeys | None) -> Iterator[ProviderKeys | None]:
     if not keys:
         yield None
         return
-    with provider_keys_scope(keys) as scoped, billing.caller_keys_scope(scoped.providers):
+    with (
+        provider_keys_scope(keys, refuse_uncovered_fallback=True) as scoped,
+        billing.caller_keys_scope(scoped.providers),
+    ):
         yield scoped
+
+
+def caller_key_rejected(exc: BaseException | None) -> bool:
+    """Whether ``exc`` is a model call's key rejection (401 / 403, or no usable
+    key) inside a run on a caller's keys. Such a run fails instead of degrading
+    (retrieval without reranking, without enrichment, without documents)."""
+    return current_provider_keys() is not None and is_key_rejection(exc)
+
+
+def reraise_caller_key_rejection(exc: BaseException) -> None:
+    """Raise ``exc`` again when :func:`caller_key_rejected` says so. Call it
+    first in an ``except`` that would otherwise degrade."""
+    if caller_key_rejected(exc):
+        raise exc
 
 
 def in_run_key_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -211,35 +254,92 @@ def in_run_key_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def _redact_chunk(chunk):
-    if isinstance(chunk, bytes):
-        text = chunk.decode("utf-8", errors="surrogateescape")
-        cleaned = redact(text)
-        return chunk if cleaned is text else cleaned.encode("utf-8", errors="surrogateescape")
-    return redact(chunk)
+def _redact_sse_line(line: str, keys: ProviderKeys) -> str:
+    """One line of an SSE chunk: a ``data:`` line's JSON is redacted value by
+    value and serialized again; any other line is left as written (the routes
+    write only comments and JSON data lines)."""
+    if not line.startswith("data: "):
+        return line
+    payload = line[len("data: ") :]
+    try:
+        value = json.loads(payload)
+    except ValueError:
+        return f"data: {redact(payload, keys)}"
+    cleaned = redact(value, keys)
+    if cleaned is value:
+        return line
+    return f"data: {json.dumps(cleaned)}"
 
 
-def _iter_in_scope(iterable, keys: ProviderKeys):
-    """``iterable``'s items, produced inside the run-key scope and redacted.
+def _redact_chunk(chunk, keys: ProviderKeys):
+    """A streamed chunk with this run's keys redacted. A key split across two
+    chunks is not caught; only the model could write the key, and it never
+    sees it."""
+    is_bytes = isinstance(chunk, bytes)
+    text = chunk.decode("utf-8", errors="surrogateescape") if is_bytes else chunk
+    if not isinstance(text, str):
+        return chunk
+    lines = text.split("\n")
+    cleaned_lines = [_redact_sse_line(line, keys) for line in lines]
+    if all(a is b for a, b in zip(cleaned_lines, lines, strict=True)):
+        return chunk
+    cleaned = "\n".join(cleaned_lines)
+    return cleaned.encode("utf-8", errors="surrogateescape") if is_bytes else cleaned
 
-    A streamed response's generator runs after the view has returned, so the
-    view's scope is closed by then; this one is open for as long as the
-    response is being produced, in the thread producing it (the pattern the
-    routes already use for the run id). Every chunk is redacted on its way
-    out, a last guard for an error text a route formats itself.
+
+def _stream_in_scope(iterable, keys: ProviderKeys):
+    """``iterable`` (a streamed response body), produced step by step inside the
+    run-key scope, and redacted chunk by chunk.
+
+    The body's generator runs after the view has returned, so the view's scope
+    is closed by then. The scope is opened for each step and closed again
+    before the chunk is handed to the server, and the body is closed inside it
+    too (on a client disconnect its GeneratorExit handlers hand the run to a
+    background thread, which must find the scope open). So the server thread's
+    context holds the keys only while a step of this run runs, never between
+    steps or after the response: a thread reused for the next request starts
+    without them.
+
+    Not ``iterate_within``'s context of its own: Flask's ``stream_with_context``
+    pushes the request context in the view's context when the body is
+    created, so the body's last step, which pops it, must run in that context.
+    Threads a step starts copy the scope; one that outlives the step opens it
+    again itself (``in_run_key_scope``), or its calls to the caller's providers
+    are refused rather than made on another key.
     """
-    with run_key_scope(keys):
-        try:
-            for chunk in iterable:
-                yield _redact_chunk(chunk)
-        finally:
-            # Close the inner stream here, inside the scope: on a client
-            # disconnect its GeneratorExit handlers hand the run to a
-            # background thread, which must still find the keys (and their
-            # redaction and billing scope) open.
-            close = getattr(iterable, "close", None)
-            if close is not None:
+    it = iter(iterable)
+    try:
+        while True:
+            with run_key_scope(keys):
+                try:
+                    chunk = next(it)
+                except StopIteration:
+                    return
+            yield _redact_chunk(chunk, keys)
+    finally:
+        close = getattr(iterable, "close", None)
+        if close is not None:
+            with run_key_scope(keys):
                 close()
+
+
+def _redact_response(response, keys: ProviderKeys) -> None:
+    """Redact a complete (not streamed) response body: a JSON body value by
+    value, then serialized again; any other body as text."""
+    body = response.get_data(as_text=True)
+    if response.is_json:
+        try:
+            value = json.loads(body)
+        except ValueError:
+            value = None
+        else:
+            cleaned = redact(value, keys)
+            if cleaned is not value:
+                response.set_data(json.dumps(cleaned))
+            return
+    cleaned_text = redact(body, keys)
+    if cleaned_text is not body:
+        response.set_data(cleaned_text)
 
 
 def accepts_run_provider_keys(view: Callable[..., Any]) -> Callable[..., Any]:
@@ -270,16 +370,12 @@ def accepts_run_provider_keys(view: Callable[..., Any]) -> Callable[..., Any]:
             return view(*args, **kwargs)
         with run_key_scope(keys):
             rv = view(*args, **kwargs)
-            response = rv[0] if isinstance(rv, tuple) else rv
-            if isinstance(response, Response) and not response.is_streamed:
-                # A non-streamed answer is complete here: redact it while the
-                # keys are still registered.
-                body = response.get_data(as_text=True)
-                cleaned = redact(body)
-                if cleaned is not body:
-                    response.set_data(cleaned)
-        if isinstance(response, Response) and response.is_streamed:
-            response.response = _iter_in_scope(response.response, keys)
+        response = rv[0] if isinstance(rv, tuple) else rv
+        if isinstance(response, Response):
+            if response.is_streamed:
+                response.response = _stream_in_scope(response.response, keys)
+            else:
+                _redact_response(response, keys)
         return rv
 
     return decorated
