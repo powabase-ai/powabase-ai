@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/powabase-ai/powabase-ai/compare/v0.23.3...v0.24.0) (2026-12-22)
+
+
+### Features
+
+* **runs:** per-run provider keys for agent and orchestration runs ([#167](https://github.com/powabase-ai/powabase-ai/issues/167)) ([d27cd22](https://github.com/powabase-ai/powabase-ai/commit/d27cd22c138bd6c7552741f531f1c61e9dcbe045))
+
 ## [0.23.3](https://github.com/powabase-ai/powabase-ai/compare/v0.23.2...v0.23.3) (2026-12-17)
 
 
