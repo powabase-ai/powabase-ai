@@ -46,6 +46,13 @@ from ..services import billing_port as billing
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
+from ..services.run_provider_keys import (
+    accepts_run_provider_keys,
+    caller_key_providers,
+    caller_key_rejected,
+    in_run_key_scope,
+    reraise_caller_key_rejection,
+)
 from ..services import stream_pump
 from ..services.run_context import (
     reset_run_id,
@@ -1627,6 +1634,7 @@ def delete_session_for_agent(agent_id: str, session_id: str):
 @agents_bp.route("/<agent_id>/run", methods=["POST"])
 @require_user_auth
 @admit_run
+@accepts_run_provider_keys
 def run_agent(agent_id: str):
     """
     Run an agent (non-streaming).
@@ -1818,6 +1826,8 @@ def run_agent(agent_id: str):
                 context_handler_id = handler_id
                 query_enrichment = retrieval_result.get("query_enrichment")
             except Exception as e:
+                # A run on its caller's keys fails on a rejected key (no fallback).
+                reraise_caller_key_rejection(e)
                 logger.warning("Failed to retrieve RAG context for agent %s: %s", agent_id, e)
                 db.session.rollback()
                 rag_warning = f"Failed to retrieve knowledge base context: {e}. The agent responded without document context."
@@ -2020,6 +2030,15 @@ def run_agent(agent_id: str):
         except Exception:
             logger.exception("Failed to persist failed run")
 
+        if caller_key_rejected(e):
+            # The caller's own key was refused by its provider: not a fault here.
+            return jsonify(
+                {
+                    "error": f"Agent run failed: {e}",
+                    "code": "provider_key_rejected",
+                    "run_id": run_id,
+                }
+            ), 400
         error_msg = f"Agent run failed: {e}. If this persists, verify that referenced knowledge bases and sources still exist in the ai schema."
         return jsonify({"error": error_msg, "run_id": run_id}), 500
     finally:
@@ -2034,6 +2053,7 @@ def run_agent(agent_id: str):
 @agents_bp.route("/<agent_id>/run/stream", methods=["POST"])
 @require_user_auth
 @admit_run
+@accepts_run_provider_keys
 def run_agent_stream(agent_id: str):
     """
     Stream an agent's response using Server-Sent Events (SSE).
@@ -2306,6 +2326,8 @@ def run_agent_stream(agent_id: str):
                     context_handler_id = handler_id
                     query_enrichment = retrieval_result.get("query_enrichment")
                 except Exception as e:
+                    # A run on its caller's keys fails on a rejected key.
+                    reraise_caller_key_rejection(e)
                     logger.warning(f"Failed to retrieve RAG context: {e}")
                     db.session.rollback()
 
@@ -2558,7 +2580,12 @@ def run_agent_stream(agent_id: str):
                 # The loop keeps running after a disconnect until it sees the
                 # abort signal; it holds the run's gate slot until then.
                 worker_let_go = run_life.carry_on()
-                worker = threading.Thread(target=lambda: _captured_ctx.run(run_agent), daemon=True)
+                # Re-entered in the thread: the run-key scope (if any) outlives
+                # the stream when the client disconnects.
+                _run_agent_scoped = in_run_key_scope(run_agent)
+                worker = threading.Thread(
+                    target=lambda: _captured_ctx.run(_run_agent_scoped), daemon=True
+                )
                 start_carried_on(worker, worker_let_go)
                 react_started = True
 
@@ -3080,11 +3107,14 @@ def run_agent_stream(agent_id: str):
                     # The rest of the stream, from the pump: the worker owns
                     # llm_gen now, and a second reader would collide with it.
                     _remaining = llm_pump.items()
+                    # Wrapped here, not in the lambda: the lambda runs in the
+                    # new thread, where no run-key scope is open yet.
+                    _finish_scoped = in_run_key_scope(_finish_run_in_background)
                     t = threading.Thread(
                         target=lambda: _carried_on(
                             _carry_on,
                             _disconnect_ctx.run,
-                            _finish_run_in_background,
+                            _finish_scoped,
                             app,
                             run_id,
                             _remaining,
@@ -3254,11 +3284,12 @@ def run_agent_stream(agent_id: str):
                     "citation_map": citation_map if citation_map else None,
                 }
                 _carry_on = run_life.carry_on()
+                _finish_scoped = in_run_key_scope(_finish_run_in_background)
                 t = threading.Thread(
                     target=lambda: _carried_on(
                         _carry_on,
                         _predisconnect_ctx.run,
-                        _finish_run_in_background,
+                        _finish_scoped,
                         app,
                         run_id,
                         llm_gen,
@@ -3348,6 +3379,12 @@ def run_agent_stream(agent_id: str):
                     completed_at=datetime.now(UTC),
                     events=events_for_db,
                 )
+                # A run on its caller's keys that failed before its row was
+                # written (knowledge-base retrieval refused on the caller's
+                # key, say) updated nothing: write it below instead, so the
+                # caller can see why. Other runs keep the old behaviour.
+                if not run_persisted and caller_key_providers() is not None:
+                    raise LookupError(f"run {run_id} was not persisted yet")
                 db.session.commit()
             except Exception:
                 logger.exception("Failed to update run %s to failed", run_id)
@@ -3534,5 +3571,7 @@ def get_agent_run(run_id: str):
             "citation_units": citation_units,
             "reasoning_steps": row.reasoning_steps,
             "created_at": row.created_at.isoformat() if row.created_at else None,
+            # Which providers this run used its caller's own key for; never a key.
+            "caller_key_providers": row.caller_key_providers,
         }
     )

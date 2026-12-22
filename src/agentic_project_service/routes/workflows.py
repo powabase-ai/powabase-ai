@@ -15,6 +15,7 @@ from ..db import db, AI_SCHEMA
 from ..services import billing_port as billing
 from ..services.llm_availability import check_model_available
 from ..services.rate_limit import rate_limit_executions
+from ..services.run_provider_keys import refuses_run_provider_keys
 from ..services.run_gate import admit_run
 from ..services.run_context import (
     reset_run_id,
@@ -509,6 +510,7 @@ def save_graph(workflow_id: str):
 
 @workflows_bp.route("/<workflow_id>/execute", methods=["POST"])
 @require_service_role
+@refuses_run_provider_keys
 @admit_run
 @rate_limit_executions
 def execute_workflow(workflow_id: str):
@@ -701,6 +703,7 @@ def execute_workflow(workflow_id: str):
 
 @workflows_bp.route("/<workflow_id>/execute/stream", methods=["POST"])
 @require_service_role
+@refuses_run_provider_keys
 @admit_run
 @rate_limit_executions
 def execute_workflow_stream(workflow_id: str):

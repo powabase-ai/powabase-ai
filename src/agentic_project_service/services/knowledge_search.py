@@ -48,6 +48,9 @@ from ..strategies.graph_defaults import (
 )
 
 from agentic.knowledge.retrieval import TreeSearchAlgorithm, apply_source_limits
+from agentic.llm.provider_keys import scoped_key_for_model
+
+from .run_provider_keys import reraise_caller_key_rejection
 
 logger = logging.getLogger(__name__)
 
@@ -153,12 +156,26 @@ def _merge_floor_items(
     return merged
 
 
+def query_embedding_key_kwargs(embedding_model: str) -> dict[str, str]:
+    """The ``api_key`` argument for a query-embedding call to ``embedding_model``.
+
+    Query embeddings are sent with the platform's env key, so this is empty --
+    except inside a run whose caller supplied a key for the model's provider
+    (services/run_provider_keys): that key is passed, and the platform's key
+    is never used for that provider in the run.
+    """
+    key = scoped_key_for_model(embedding_model)
+    return {"api_key": key} if key is not None else {}
+
+
 def _embed_query_for_floor(query: str, indexing_config: dict) -> tuple[list[float], int]:
     """Embed a query the same way the chunk retrievers do, for floor back-fill."""
     from litellm import embedding as litellm_embedding
 
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
-    resp = litellm_embedding(model=embedding_model, input=query)
+    resp = litellm_embedding(
+        model=embedding_model, input=query, **query_embedding_key_kwargs(embedding_model)
+    )
     emb = resp.data[0]["embedding"]
     return emb, len(emb)
 
@@ -376,7 +393,9 @@ def _apply_reranking(
     all results, and returns the top `final_top_k` items.
 
     On any failure, logs an error and falls back to the original results
-    truncated to `final_top_k` (search never breaks due to reranker issues).
+    truncated to `final_top_k` (search never breaks due to reranker issues),
+    except in a run on its caller's keys whose key the provider rejected:
+    that fails the run (services/run_provider_keys).
 
     Args:
         query: The search query (may be enriched/reformulated).
@@ -461,7 +480,9 @@ def _apply_reranking(
         )
         return reranked_items
 
-    except Exception:
+    except Exception as e:
+        # A run on its caller's keys fails on a rejected key (no fallback).
+        reraise_caller_key_rejection(e)
         logger.exception(
             f"Reranking failed with model '{model}', falling back to original ordering"
         )
@@ -484,7 +505,9 @@ def _run_vector_search(
 
     embed_text = enriched_query or query
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
-    embedding_response = litellm_embedding(model=embedding_model, input=embed_text)
+    embedding_response = litellm_embedding(
+        model=embedding_model, input=embed_text, **query_embedding_key_kwargs(embedding_model)
+    )
     query_embedding = embedding_response.data[0]["embedding"]
 
     source_ids = kwargs.get("source_ids")
@@ -554,7 +577,9 @@ def _run_hybrid_search(
 
     embed_text = enriched_query or query
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
-    embedding_response = litellm_embedding(model=embedding_model, input=embed_text)
+    embedding_response = litellm_embedding(
+        model=embedding_model, input=embed_text, **query_embedding_key_kwargs(embedding_model)
+    )
     query_embedding = embedding_response.data[0]["embedding"]
 
     vector_weight = retrieval_config.get("vector_weight", HYBRID_DEFAULT_VECTOR_WEIGHT)
@@ -628,7 +653,9 @@ async def _arun_vector_search(
 
     embed_text = enriched_query or query
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
-    embedding_response = litellm_embedding(model=embedding_model, input=embed_text)
+    embedding_response = litellm_embedding(
+        model=embedding_model, input=embed_text, **query_embedding_key_kwargs(embedding_model)
+    )
     query_embedding = embedding_response.data[0]["embedding"]
 
     source_ids = kwargs.get("source_ids")
@@ -683,7 +710,9 @@ async def _arun_hybrid_search(
 
     embed_text = enriched_query or query
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
-    embedding_response = litellm_embedding(model=embedding_model, input=embed_text)
+    embedding_response = litellm_embedding(
+        model=embedding_model, input=embed_text, **query_embedding_key_kwargs(embedding_model)
+    )
     query_embedding = embedding_response.data[0]["embedding"]
 
     vector_weight = retrieval_config.get("vector_weight", HYBRID_DEFAULT_VECTOR_WEIGHT)

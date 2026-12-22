@@ -762,6 +762,9 @@ class AgentRun(db.Model):
     )
     # Denormalized identity + typed usage cols (replaces `usage` / `tool_calls`
     # JSONB; see migration 0018). Populated by services/session.py.
+    # Providers the run's caller supplied its own key for (sorted names, never
+    # a key); NULL when it supplied none. See services/run_provider_keys.py.
+    caller_key_providers: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     model: Mapped[str | None] = mapped_column(db.String(128), nullable=True)
     prompt_tokens: Mapped[int | None] = mapped_column(db.Integer, nullable=True)
@@ -1286,6 +1289,9 @@ class OrchestrationRunModel(db.Model):
     reasoning_requested: Mapped[bool | None] = mapped_column(db.Boolean, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(db.DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(db.DateTime(timezone=True), nullable=True)
+    # Providers the run's caller supplied its own key for (sorted names, never
+    # a key); NULL when it supplied none. See services/run_provider_keys.py.
+    caller_key_providers: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     # Typed usage cols (replaces `usage` JSONB; see migration 0018).
     model: Mapped[str | None] = mapped_column(db.String(128), nullable=True)
     prompt_tokens: Mapped[int | None] = mapped_column(db.Integer, nullable=True)

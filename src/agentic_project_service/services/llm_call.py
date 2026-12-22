@@ -32,6 +32,8 @@ from .ai_provider_keys_resolver import (
     get_all_user_provider_keys,
     resolve_api_key_for_model,
 )
+from agentic.llm.provider_keys import scoped_key_for_model
+
 from . import billing_port as billing
 
 
@@ -82,8 +84,13 @@ def with_llm_key(model: str):
     Uses the ``cached_byok_resolver`` snapshot when set (per-task);
     otherwise reads from the DB per call (per-request semantics).
     """
-    cached = _cached_byok.get()
-    provider_keys = cached if cached is not None else get_all_user_provider_keys()
-    api_key = resolve_api_key_for_model(model, provider_keys)
+    # The run's caller's key, when it has one for this provider, wins outright
+    # (services/run_provider_keys): the project's keys are not even read, so a
+    # DB error there cannot fail a call that never needed them.
+    api_key = scoped_key_for_model(model)
+    if api_key is None:
+        cached = _cached_byok.get()
+        provider_keys = cached if cached is not None else get_all_user_provider_keys()
+        api_key = resolve_api_key_for_model(model, provider_keys)
     with billing.llm_call_scope():
         yield api_key

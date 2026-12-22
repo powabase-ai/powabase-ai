@@ -20,6 +20,7 @@ from ..services import agent_sql
 from ..services.agent_sql import AgentSqlRejected
 from ..services.external_api import firecrawl_api_base, parse_retry_after
 from ..services.llm_call import with_llm_key
+from ..services.run_provider_keys import reraise_caller_key_rejection
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import get_setting
 from ..services.storage import SOURCES_BUCKET, StorageError, get_storage, get_storage_for_user
@@ -1111,6 +1112,8 @@ def _analyze_single_image(image_url, model, timeout):
             )
         return response.choices[0].message.content or "[No description returned]"
     except Exception as e:
+        # A run on its caller's keys fails on a rejected key (no fallback).
+        reraise_caller_key_rejection(e)
         logger.warning("Vision analysis failed for %s: %s", image_url, e)
         return "[Image could not be analyzed]"
 

@@ -25,6 +25,7 @@ from ..db import AI_SCHEMA
 from ..models.tenant import AgentRunStatus
 from .citation_registry import KIND_KB_CHUNK, CitationUnit
 from .context_handler import _resolve_image_refs
+from .run_provider_keys import caller_key_providers, redact
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +704,15 @@ def build_messages_for_llm(
     return messages_for_llm
 
 
+def _caller_key_providers_json() -> str | None:
+    """The JSON for a new run row's ``caller_key_providers``: the providers the
+    open run-key scope has a caller's key for, or None (SQL NULL) outside one.
+    Read from the scope so every row a caller-key run writes, its delegated
+    sub-agents' included, records it."""
+    providers = caller_key_providers()
+    return json.dumps(providers) if providers else None
+
+
 def persist_agent_run(
     db_session: Session,
     run_id: str,
@@ -766,7 +776,8 @@ def persist_agent_run(
              agent_id, model,
              prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
              cache_creation_tokens, total_tokens,
-             tool_call_count, tool_call_error_count, tool_call_duration_ms_total)
+             tool_call_count, tool_call_error_count, tool_call_duration_ms_total,
+             caller_key_providers)
             VALUES (:id, :session_id, :run_id, :context_handler_id, :status,
                     CAST(:input_messages AS jsonb), CAST(:output_messages AS jsonb),
                     :content, CAST(:retrieved_context AS jsonb),
@@ -777,7 +788,8 @@ def persist_agent_run(
                     :agent_id, :model,
                     :prompt_tokens, :completion_tokens, :reasoning_tokens,
                     :cached_tokens, :cache_creation_tokens, :total_tokens,
-                    :tool_call_count, :tool_call_error_count, :tool_call_duration_ms_total)
+                    :tool_call_count, :tool_call_error_count, :tool_call_duration_ms_total,
+                    CAST(:caller_key_providers AS jsonb))
             """
         ),
         {
@@ -790,12 +802,12 @@ def persist_agent_run(
             "output_messages": json.dumps(output_messages) if output_messages else None,
             "content": content,
             "retrieved_context": json.dumps(retrieved_context) if retrieved_context else None,
-            "error": error,
+            "error": redact(error),
             "started_at": started_at or now,
             "completed_at": completed_at,
             "created_at": created_at or now,
             "steps": steps,
-            "events": _safe_json_dumps(events, "[]") if events else None,
+            "events": _safe_json_dumps(redact(events), "[]") if events else None,
             "reasoning_steps": _safe_json_dumps(reasoning_steps, "[]") if reasoning_steps else None,
             "parent_orchestration_run_id": parent_orchestration_run_id,
             "parent_workflow_execution_id": parent_workflow_execution_id,
@@ -810,6 +822,7 @@ def persist_agent_run(
             "tool_call_count": tc["count"],
             "tool_call_error_count": tc["error_count"],
             "tool_call_duration_ms_total": tc["duration_ms_total"],
+            "caller_key_providers": _caller_key_providers_json(),
         },
     )
 
@@ -997,7 +1010,7 @@ def update_agent_run(
         params["retrieved_context"] = json.dumps(retrieved_context)
     if error is not None:
         updates.append("error = :error")
-        params["error"] = error
+        params["error"] = redact(error)
     elif status is AgentRunStatus.COMPLETED:
         # A completed run has no error, including one the stale-run cleanup
         # may have written while the run was in fact still going.
@@ -1013,7 +1026,7 @@ def update_agent_run(
         params["steps"] = steps
     if events is not None:
         updates.append("events = CAST(:events AS jsonb)")
-        params["events"] = _safe_json_dumps(events, "[]")
+        params["events"] = _safe_json_dumps(redact(events), "[]")
     if tool_calls is not None:
         tc = _summarize_tool_calls(tool_calls)
         updates.append("tool_call_count = :tool_call_count")

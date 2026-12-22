@@ -306,6 +306,72 @@ reachable from a tool.
 - `POST /api/agents` - Create agent
 - `POST /api/agents/<id>/run` - Execute agent
 
+### A run on the caller's own provider keys
+
+`POST /api/agents/<id>/run`, `POST /api/agents/<id>/run/stream` and
+`POST /api/orchestrations/<id>/run/stream` accept an optional `provider_keys`
+object: provider name to API key, for this run only.
+
+```json
+{"message": "...", "provider_keys": {"openai": "sk-...", "cohere": "..."}}
+```
+
+- **Which calls.** Every model call of the run to a named provider uses that
+  key instead of the key it would use otherwise: the agent's, the
+  supervisor's and every sub-agent's completions (the parallel strategy's
+  merging agent and context compaction included), tool model calls, and at
+  query time query enrichment, query embeddings, reranking and tree search. A
+  provider the object does not name keeps today's key: the project's key for
+  completions, and for query embeddings and reranking the platform's env key
+  (they never used the project's key). A reranker configured with its own
+  `api_base` keeps its own key; a caller's key is never sent to another
+  address.
+- **No fallback.** A named provider is never called with another key in the
+  run, and an agent on a named provider does not move to a `fallback_model`
+  of a provider the object does not name. A key the provider rejects fails
+  the run, on retrieval too: a rejected reranking, query enrichment, tree
+  search or knowledge-base search fails the run instead of answering without
+  it. On the stream routes the run has already answered `200`, so the failure
+  arrives as an SSE `error` event and the stored run is `failed`; the
+  non-streaming route answers `400` with `code: "provider_key_rejected"` for
+  a key rejected before the model answered, and `200` with `status: "failed"`
+  for one the model call itself rejected.
+- **Providers.** `openai`, `anthropic`, `google`, `openrouter`, `berget`,
+  `lyceum`, `cohere`, `voyage`. `google` covers Google AI Studio models
+  (`gemini/...`) only. Vertex AI authenticates with cloud credentials, not an
+  API key, so in a run that names `google` a Vertex model (`vertex_ai/...`, or
+  a bare `gemini-*` name, which routes to Vertex) is refused with `400`
+  before anything is sent; name it `gemini/...`.
+- **Keys.** At most one per provider (names are case-insensitive, and a name
+  given twice is refused), 20 to 1024 printable ASCII characters without
+  whitespace, `"` or `\`, holding letters and digits. Surrounding whitespace
+  is stripped.
+- **Errors.** Refusals answer `{"error": "...", "code": "..."}` and never
+  quote what was sent, checked in this order: `403 provider_keys_forbidden`
+  (an end user's token: service role only), `501 provider_keys_unsupported`
+  (this deployment's billing cannot meter such a run), `400
+  provider_keys_require_https` (see Transport), `400 invalid_provider_keys`.
+  The webhook trigger and the workflow execute routes refuse the field (`400
+  provider_keys_not_supported_here`) instead of ignoring or storing it.
+- **Never stored, never echoed.** The keys stay in memory for the run. No row,
+  event, log line or response holds them. Error texts that quote one are
+  redacted to `[REDACTED]` (this run's keys, in JSON values) in stored runs,
+  events, knowledge-base search errors, responses and logs. The run row
+  records only the providers, sorted, as `caller_key_providers`, `null` for a
+  run without caller keys (returned by `GET /api/agents/runs/<id>` and
+  `GET /api/orchestrations/runs/<id>`).
+- **Billing.** The billing adapter is told which providers are on the caller's
+  keys and treats those calls as it treats a project's own keys. Every charge
+  posted through the billing port inside the run carries
+  `caller_key_providers` in its metadata; rows an adapter writes itself (a
+  litellm callback) carry it only if the adapter adds it. An adapter that does
+  not declare support makes the routes answer `501`.
+- **Transport.** Send the keys over HTTPS only. With
+  `RUN_PROVIDER_KEYS_REQUIRE_HTTPS` set to `1`, `true`, `yes` or `on`, the
+  service accepts them only on a request its proxy marks
+  `X-Forwarded-Proto: https`; a request without the header, or with any other
+  value, is refused.
+
 ## License
 
 This service is source-available under the

@@ -10,6 +10,7 @@ import logging
 import os
 import time
 
+from agentic.llm.provider_keys import install_log_redaction
 from alembic import command as alembic_command
 from flask import Flask, g, jsonify, request
 from sqlalchemy import text
@@ -44,6 +45,9 @@ from .routes.internal_docs import internal_docs_bp
 from .models import tenant  # noqa: F401
 
 logging.basicConfig(level=logging.INFO)
+# Provider keys a run's caller supplies (services/run_provider_keys) never
+# reach a log line, whichever logger writes it, litellm's included.
+install_log_redaction()
 logger = logging.getLogger(__name__)
 
 
