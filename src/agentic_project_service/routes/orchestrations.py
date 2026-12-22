@@ -56,6 +56,7 @@ from ..services.context_handler import resolve_tool_call_image_refs
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
+from ..services.run_provider_keys import accepts_run_provider_keys, in_run_key_scope
 from ..services.run_context import (
     reset_run_id,
     set_run_id,
@@ -1311,6 +1312,7 @@ def _orchestration_agent_ids(orch_id: str) -> set[str]:
 @orchestrations_bp.route("/<orch_id>/run/stream", methods=["POST"])
 @require_user_auth
 @admit_run
+@accepts_run_provider_keys
 def run_orchestration_stream(orch_id: str):
     """Run an orchestration with SSE streaming.
 
@@ -1760,8 +1762,11 @@ def run_orchestration_stream(orch_id: str):
             # After a disconnect the worker runs on until it sees the abort
             # signal; it holds the gate slot and the liveness record until then.
             worker_let_go = run_life.carry_on()
+            # Re-entered in the thread: the run-key scope (if any) outlives
+            # the stream when the client disconnects.
+            _run_orchestration_scoped = in_run_key_scope(run_orchestration)
             worker = threading.Thread(
-                target=lambda: _captured_ctx.run(run_orchestration), daemon=True
+                target=lambda: _captured_ctx.run(_run_orchestration_scoped), daemon=True
             )
             start_carried_on(worker, worker_let_go)
 
@@ -2096,6 +2101,8 @@ def get_orchestration_run(run_id: str):
             "started_at": (run.started_at.isoformat() if run.started_at else None),
             "completed_at": (run.completed_at.isoformat() if run.completed_at else None),
             "citation_units": citation_units,
+            # Which providers this run used its caller's own key for; never a key.
+            "caller_key_providers": run.caller_key_providers,
             "child_runs": [
                 {
                     "run_id": cr.run_id,

@@ -88,6 +88,10 @@ dependencies = [
     # and agentic.llm.retired_models maps every model OpenAI shut down in
     # Oct/Dec 2026 to its gpt-5.4 replacement, which page_visuals and the
     # settings read use.
+    # The per-run provider keys (services/run_provider_keys.py) need
+    # agentic.llm.provider_keys (powabase-ai/agentic#71). Until it is
+    # released, [tool.uv.sources] below pins that pull request's commit; on
+    # release, drop the source and raise this floor to that version.
     "powabase-agentic[rerankers]>=0.12.1",
     "pglast>=8.4",
 ]
@@ -138,3 +142,7 @@ pythonpath = ["src"]
 markers = ["integration: requires database"]
 addopts = ["-v"]
 asyncio_mode = "strict"
+
+# Temporary, until powabase-ai/agentic#71 is released: see the dependency above.
+[tool.uv.sources]
+powabase-agentic = { git = "https://github.com/powabase-ai/agentic", rev = "4e68b564072a4e763965a5cdd45019266279f96a" }

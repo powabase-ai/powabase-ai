@@ -82,6 +82,9 @@ class NoopBillingAdapter:
     def per_batch_callback(self, **_kw):
         return None
 
+    def caller_keys_scope(self, providers: frozenset[str]) -> AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
 
 _adapter: BillingAdapter = NoopBillingAdapter()
 
@@ -111,7 +114,16 @@ def charge(
     """idempotency_action: the stable identity action used to build the idempotency
     KEY, when it differs from the billed ``action`` (e.g. a charge whose billed
     category is resolved after a fallback — the key must stay retry-stable on the
-    originally-requested action). Defaults to ``action``."""
+    originally-requested action). Defaults to ``action``.
+
+    Inside a run whose caller supplied provider keys (services/run_provider_keys)
+    the metadata also carries ``caller_key_providers``: the providers whose
+    model calls in this run are on the caller's key, never the key itself."""
+    from .run_provider_keys import caller_key_providers
+
+    providers = caller_key_providers()
+    if providers:
+        metadata = {**(metadata or {}), "caller_key_providers": providers}
     return _adapter.charge(
         action=action,
         quantity=quantity,
@@ -133,6 +145,30 @@ def llm_call_scope() -> AbstractContextManager[None]:
 
 def per_batch_callback(*, config_id: str, action: str, enabled: bool = True):
     return _adapter.per_batch_callback(config_id=config_id, action=action, enabled=enabled)
+
+
+def supports_caller_keys() -> bool:
+    """Whether the registered adapter can meter a run whose model calls use
+    provider keys the run's caller supplied (services/run_provider_keys).
+
+    An adapter can if it implements the optional ``caller_keys_scope``
+    (the no-op adapter does: it charges nothing). Without it, an adapter would
+    charge such a run's model calls as if the platform had paid for them, so
+    the routes refuse ``provider_keys`` instead."""
+    return callable(getattr(_adapter, "caller_keys_scope", None))
+
+
+def caller_keys_scope(providers: frozenset[str]) -> AbstractContextManager[None]:
+    """Tell the adapter that, inside this block, every model call to one of
+    ``providers`` (project key provider names: openai, google, ...) is made
+    with a key the run's caller supplied, so the caller, not the platform,
+    pays the provider for it. The adapter treats those calls as it treats a
+    project's own keys. Optional on an adapter: one without it gets a no-op
+    here, and ``supports_caller_keys`` is False for it."""
+    scope = getattr(_adapter, "caller_keys_scope", None)
+    if not callable(scope):
+        return contextlib.nullcontext()
+    return scope(frozenset(providers))
 
 
 def task_context(fn):

@@ -6,6 +6,7 @@ import logging
 import os
 
 import litellm
+from agentic.llm.provider_keys import scoped_key_for_model
 
 from ..db import db
 from ..models.tenant import AIProviderKey
@@ -179,12 +180,20 @@ def get_user_provider_keys_with_dropped() -> tuple[dict[str, str], list[str]]:
 def resolve_api_key_for_model(model: str, provider_keys: dict[str, str]) -> str | None:
     """Resolve the API key for an LLM model. Used at LiteLLM call time.
 
-    Looks up `provider_keys` first; falls back to pod env var (operator default).
+    Inside a run whose caller supplied a key for the model's provider
+    (services/run_provider_keys) that key is the answer, whatever
+    ``provider_keys`` holds: a run never falls back to the project's or the
+    platform's key for a provider its caller named.
+
+    Otherwise looks up `provider_keys` first; falls back to pod env var (operator default).
     Returns None if neither has a key and the provider is one litellm knows
     itself — LiteLLM will surface the error. For an openai_like provider
     (Berget, Lyceum) it raises :class:`ProviderKeyMissing` instead, because
     litellm would send that request with OPENAI_API_KEY.
     """
+    scoped = scoped_key_for_model(model)
+    if scoped is not None:
+        return scoped
     try:
         _, provider, _, _ = litellm.get_llm_provider(model)
     except Exception:

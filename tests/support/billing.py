@@ -4,6 +4,7 @@ tests can assert billing wiring behaviorally without a live billing service."""
 from __future__ import annotations
 
 import contextlib
+import contextvars
 
 from werkzeug.exceptions import HTTPException, ServiceUnavailable
 
@@ -13,6 +14,14 @@ from agentic_project_service.services.billing_port import ChargeOutcome
 class _PaymentRequired(HTTPException):
     code = 402
     description = "Payment Required"
+
+
+# Which providers the innermost caller_keys_scope of a RecordingBillingAdapter
+# names, so a test can ask, from inside a model call, whether the adapter was
+# told that call is on the caller's key.
+_caller_key_providers: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "recording_billing_caller_key_providers", default=frozenset()
+)
 
 
 class RecordingBillingAdapter:
@@ -27,6 +36,8 @@ class RecordingBillingAdapter:
         self.charges: list[dict] = []
         self.balance_checks: list[int] = []
         self.llm_scopes = 0
+        # Every caller_keys_scope(providers) entered, in order.
+        self.caller_key_scopes: list[frozenset[str]] = []
         # Records every per_batch_callback(...) wiring call so call-site tests
         # can assert config_id/action/enabled without a live billing service.
         self.per_batch_calls: list[dict] = []
@@ -80,6 +91,21 @@ class RecordingBillingAdapter:
 
     def task_scope(self):
         return contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def caller_keys_scope(self, providers):
+        self.caller_key_scopes.append(frozenset(providers))
+        token = _caller_key_providers.set(frozenset(providers))
+        try:
+            yield
+        finally:
+            _caller_key_providers.reset(token)
+
+    @staticmethod
+    def active_caller_key_providers() -> frozenset[str]:
+        """The providers the innermost open caller_keys_scope names (in the
+        calling context), empty outside one."""
+        return _caller_key_providers.get()
 
     def per_batch_callback(self, *, config_id, action, enabled=True):
         self.per_batch_calls.append({"config_id": config_id, "action": action, "enabled": enabled})

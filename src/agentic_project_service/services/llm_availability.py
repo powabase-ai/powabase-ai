@@ -36,11 +36,18 @@ def list_byok_providers(project_id: str | None = None) -> frozenset[str]:
 
 def check_model_available(model: str) -> None:
     """Raise Flask 400 when the model has neither a project provider-key nor a
-    platform env key. Called at agent/orchestration/workflow run entry."""
+    platform env key. Called at agent/orchestration/workflow run entry.
+
+    A model whose provider the run's caller supplied a key for
+    (services/run_provider_keys) is available: the run uses that key."""
     import litellm
+    from agentic.llm.provider_keys import scoped_key_for_model
     from flask import abort
 
     from .ai_provider_keys_resolver import _BYOK_PROVIDER_ALIAS
+
+    if scoped_key_for_model(model) is not None:
+        return
 
     try:
         _, provider, _, _ = litellm.get_llm_provider(model)

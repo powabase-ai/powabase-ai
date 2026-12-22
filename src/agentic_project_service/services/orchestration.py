@@ -28,6 +28,7 @@ from ..services.ai_provider_keys_resolver import (
     get_user_provider_keys_with_dropped,
     resolve_api_key_or_raise_for_drop_using,
 )
+from ..services.run_provider_keys import caller_key_providers, redact
 from ..services.session import SessionNotAccessible, same_uuid
 from ..services.settings_registry import get_setting
 from ..services.tool_caller import ToolCaller
@@ -448,6 +449,7 @@ def create_orchestration_run(
         input_messages=[{"role": "user", "content": message}],
         started_at=datetime.now(UTC),
         reasoning_requested=reasoning_requested,
+        caller_key_providers=caller_key_providers(),
     )
     db.session.add(run)
     db.session.flush()
@@ -483,7 +485,7 @@ def update_orchestration_run(
         params["content"] = content
     if events is not None:
         updates.append("events = CAST(:events AS jsonb)")
-        params["events"] = json.dumps(events)
+        params["events"] = redact(json.dumps(events))
     if usage is not None:
         tokens = _unpack_usage(usage)
         updates.append("prompt_tokens = :prompt_tokens")
@@ -495,7 +497,7 @@ def update_orchestration_run(
         params.update(tokens)
     if error is not None:
         updates.append("error = :error")
-        params["error"] = error
+        params["error"] = redact(error)
     elif status == "completed":
         # A completed run has no error, including one the stale-run cleanup
         # may have written while the run was in fact still going.

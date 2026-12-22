@@ -306,6 +306,48 @@ reachable from a tool.
 - `POST /api/agents` - Create agent
 - `POST /api/agents/<id>/run` - Execute agent
 
+### A run on the caller's own provider keys
+
+`POST /api/agents/<id>/run`, `POST /api/agents/<id>/run/stream` and
+`POST /api/orchestrations/<id>/run/stream` accept an optional `provider_keys`
+object: provider name to API key, for this run only.
+
+```json
+{"message": "...", "provider_keys": {"openai": "sk-...", "cohere": "..."}}
+```
+
+- **Which calls.** Every model call of the run to a named provider uses that
+  key instead of the project's key or the platform's: the agent's, the
+  supervisor's and every sub-agent's chat completions (their fallback model
+  and context compaction included), and at query time query enrichment, query
+  embeddings, reranking and tree search. A provider the object does not name
+  keeps the project's key. Ingestion (extraction, indexing, enrichment) is a
+  separate API and does not take it.
+- **No fallback.** A named provider is never called with another key in the
+  run: a key the provider rejects fails the call, and so the run, with the
+  provider's error; the project's key is not tried.
+- **Providers.** `openai`, `anthropic`, `google` (Gemini and Vertex models),
+  `openrouter`, `berget`, `lyceum`, `cohere`, `voyage`. At most one key each,
+  8 to 1024 printable ASCII characters other than `"` and `\`. Anything else answers `400` with
+  `code: "invalid_provider_keys"`, without quoting what was sent.
+- **Who.** Service role only; an end user's token gets `403`
+  (`provider_keys_forbidden`). Workflow execute routes refuse the field
+  (`400`, `provider_keys_not_supported_here`) instead of ignoring it.
+- **Never stored, never echoed.** The keys stay in memory for the run. No row,
+  event, log line or response holds them; error texts that quote one are
+  redacted to `[REDACTED]`. The run row records only the providers, sorted,
+  as `caller_key_providers` (returned by `GET /api/agents/runs/<id>` and
+  `GET /api/orchestrations/runs/<id>`).
+- **Billing.** The billing adapter is told which providers are on the caller's
+  keys and treats those calls as it treats a project's own keys; every charge
+  posted inside the run carries `caller_key_providers` in its metadata. A
+  billing adapter that cannot do this makes the routes answer `501`
+  (`provider_keys_unsupported`).
+- **Transport.** Send the keys over HTTPS only. With
+  `RUN_PROVIDER_KEYS_REQUIRE_HTTPS=true` the service refuses them (`400`,
+  `provider_keys_require_https`) on a request its proxy marks
+  `X-Forwarded-Proto: http`.
+
 ## License
 
 This service is source-available under the

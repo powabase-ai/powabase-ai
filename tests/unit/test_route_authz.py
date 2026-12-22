@@ -805,6 +805,7 @@ def _agent_run(session_id):
         "tool_calls",
         "reasoning_steps",
         "created_at",
+        "caller_key_providers",
     ):
         setattr(run, column, None)
     run.session_id = session_id
@@ -1064,7 +1065,15 @@ class TestGetOrchestrationRunOwnership:
     def test_owner_sees_their_run(self):
         app = _app_with(orchestrations_route.orchestrations_bp)
         run = MagicMock(session_id="s-uuid", run_id="orun_1", orchestration_id=None)
-        for column in ("status", "content", "events", "usage", "model", "error"):
+        for column in (
+            "status",
+            "content",
+            "events",
+            "usage",
+            "model",
+            "error",
+            "caller_key_providers",
+        ):
             setattr(run, column, None)
         run.started_at = run.completed_at = None
         with (
@@ -1088,7 +1097,15 @@ class TestGetOrchestrationRunOwnership:
         """Including one in no session at all, which no end user could own."""
         app = _app_with(orchestrations_route.orchestrations_bp)
         run = MagicMock(session_id=None, run_id="orun_1", orchestration_id=None)
-        for column in ("status", "content", "events", "usage", "model", "error"):
+        for column in (
+            "status",
+            "content",
+            "events",
+            "usage",
+            "model",
+            "error",
+            "caller_key_providers",
+        ):
             setattr(run, column, None)
         run.started_at = run.completed_at = None
         with (
