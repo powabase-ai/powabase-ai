@@ -81,7 +81,7 @@ requires-dist = [
     { name = "openai", specifier = ">=1.0.0" },
     { name = "pglast", specifier = ">=8.4" },
     { name = "pgvector", specifier = ">=0.3.0" },
-    { name = "powabase-agentic", extras = ["rerankers"], git = "https://github.com/powabase-ai/agentic?rev=58a060c8704d2559543af7b8f86619c653986bc3" },
+    { name = "powabase-agentic", extras = ["rerankers"], specifier = ">=0.13.0" },
     { name = "prometheus-client", specifier = ">=0.20" },
     { name = "prometheus-flask-exporter", specifier = ">=0.23.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1.0" },
@@ -2454,8 +2454,8 @@ wheels = [
 
 [[package]]
 name = "powabase-agentic"
-version = "0.12.1"
-source = { git = "https://github.com/powabase-ai/agentic?rev=58a060c8704d2559543af7b8f86619c653986bc3#58a060c8704d2559543af7b8f86619c653986bc3" }
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "httpx" },
@@ -2478,6 +2478,10 @@ dependencies = [
     { name = "scipy" },
     { name = "seaborn" },
     { name = "tiktoken" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d0/8f/7316b7dddadd113c2815a1e4560eac801d5fd115b2414aaff46ad35e7dd9/powabase_agentic-0.13.0.tar.gz", hash = "sha256:025c87278b21e35664c8e4c618e15f73d8127893464d68a889b48bf3e6865be9", size = 746833, upload-time = "2026-12-22T17:08:19.142Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/25/21/fb1817990774b57138a90930b404ccb0e78e23390493996d27424876d5da/powabase_agentic-0.13.0-py3-none-any.whl", hash = "sha256:e153f64008873e8f79e463b9ad6223dce552a05e52bcecc032c8b0499da02826", size = 350051, upload-time = "2026-12-22T17:08:17.583Z" },
 ]
 
 [package.optional-dependencies]
