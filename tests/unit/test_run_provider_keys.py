@@ -414,6 +414,31 @@ def test_reranking_sends_the_callers_key_and_fails_the_run_when_it_is_rejected(w
     ]
 
 
+def test_a_rejected_key_for_a_provider_the_caller_did_not_name_still_degrades(wire, monkeypatch):
+    """Cohere rerank on the platform's key, in a run whose caller named only
+    openai: a rejection keeps the original order, as before."""
+    from agentic_project_service.services import knowledge_search
+
+    monkeypatch.setenv("COHERE_API_KEY", ENV_KEY)
+    wire.status = 401
+    with run_key_scope(_keys(openai=RUN_KEY)):
+        reranked = knowledge_search._apply_reranking(
+            "q", _items(), {"model": "cohere/rerank-v3.5"}, 2
+        )
+    assert [i.item_id for i in reranked] == ["i0", "i1"]
+    assert wire.keys() == [ENV_KEY]
+
+
+def test_errors_that_name_no_provider_are_not_caller_key_rejections():
+    from agentic_project_service.services.run_provider_keys import caller_key_rejected
+
+    class StorageError(Exception):
+        status_code = 401
+
+    with run_key_scope(_keys(openai=RUN_KEY)):
+        assert caller_key_rejected(StorageError("storage said 401")) is False
+
+
 def test_query_enrichment_sends_the_callers_key_and_fails_the_run_when_rejected(wire):
     from agentic_project_service.services.query_enrichment import enrich_query
 
@@ -622,8 +647,8 @@ def test_a_client_disconnect_leaves_the_scope_open_for_the_streams_cleanup(servi
 
 
 def test_a_streamed_body_never_writes_the_server_threads_context(service_role):
-    """Each step runs in a context of its own: between chunks the thread that
-    iterates the response holds no keys."""
+    """The scope is opened around each step and closed again: between chunks
+    the thread that iterates the response holds no keys."""
     from agentic.llm.provider_keys import current_provider_keys
     from werkzeug.test import EnvironBuilder
 

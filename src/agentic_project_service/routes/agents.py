@@ -48,6 +48,7 @@ from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
 from ..services.run_provider_keys import (
     accepts_run_provider_keys,
+    caller_key_providers,
     caller_key_rejected,
     in_run_key_scope,
     reraise_caller_key_rejection,
@@ -3378,14 +3379,11 @@ def run_agent_stream(agent_id: str):
                     completed_at=datetime.now(UTC),
                     events=events_for_db,
                 )
-                # A run that failed before its row was written (knowledge-base
-                # retrieval refused on the caller's key, say) updated nothing:
-                # write it below instead.
-                persisted = db.session.execute(
-                    text(f'SELECT 1 FROM "{AI_SCHEMA}".agent_runs WHERE run_id = :rid'),
-                    {"rid": run_id},
-                ).first()
-                if persisted is None:
+                # A run on its caller's keys that failed before its row was
+                # written (knowledge-base retrieval refused on the caller's
+                # key, say) updated nothing: write it below instead, so the
+                # caller can see why. Other runs keep the old behaviour.
+                if not run_persisted and caller_key_providers() is not None:
                     raise LookupError(f"run {run_id} was not persisted yet")
                 db.session.commit()
             except Exception:

@@ -719,3 +719,48 @@ def test_migration_0037_downgrades_and_upgrades(app):
             migration.upgrade()
             migration.upgrade()  # idempotent
         assert columns(conn) == {("agent_runs", "jsonb"), ("orchestration_runs", "jsonb")}
+
+
+def test_a_react_run_with_a_slow_reader_keeps_the_callers_key_for_its_second_call(
+    client, app, mock_auth, auth_headers, project_key, monkeypatch, react_agent_id
+):
+    """The second model call starts only after the client has read the first
+    chunk, read one chunk at a time (not buffered): it still carries the
+    caller's key, and the reading thread holds no keys between chunks."""
+    import threading
+
+    from agentic.llm.provider_keys import current_provider_keys
+
+    first_read = threading.Event()
+    calls: list[str | None] = []
+
+    def completion(**kwargs):
+        calls.append(kwargs.get("api_key"))
+        if len(calls) == 1:
+            return stream(["Looking it up. "], tool_call=("web_search", {"query": "refunds"}))
+        first_read.wait(10)
+        return stream(["The answer is 42."])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    marker = f"slow-reader-{uuid.uuid4()}"
+    resp = client.post(
+        f"/api/agents/{react_agent_id}/run/stream",
+        json={"message": marker, "provider_keys": {"openai": RUN_KEY}},
+        headers=auth_headers,
+        buffered=False,
+    )
+    assert resp.status_code == 200
+    body, between = [], []
+    for chunk in resp.response:
+        body.append(chunk if isinstance(chunk, bytes) else chunk.encode())
+        between.append(current_provider_keys())
+        if b"Looking it up" in body[-1]:
+            first_read.set()
+    resp.close()
+
+    assert first_read.is_set()
+    assert len(calls) == 2 and set(calls) == {RUN_KEY}
+    assert all(k is None for k in between)
+    assert RUN_KEY not in b"".join(body).decode()
+    row = _agent_run_row(app, marker)
+    assert row.status == "completed", row

@@ -42,10 +42,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from agentic.agent.errors import is_key_rejection
 from agentic.llm import ProviderKeys, provider_keys_scope
 from agentic.llm.provider_keys import (
     current_provider_keys,
+    is_caller_key_rejection,
     redact,
     scoped_key_for_model,
 )
@@ -221,10 +221,14 @@ def run_key_scope(keys: ProviderKeys | None) -> Iterator[ProviderKeys | None]:
 
 
 def caller_key_rejected(exc: BaseException | None) -> bool:
-    """Whether ``exc`` is a model call's key rejection (401 / 403, or no usable
-    key) inside a run on a caller's keys. Such a run fails instead of degrading
-    (retrieval without reranking, without enrichment, without documents)."""
-    return current_provider_keys() is not None and is_key_rejection(exc)
+    """Whether ``exc`` is the rejection of a call made on the run's caller's
+    key: a provider the caller named refused it (401 / 403), had no usable key,
+    or the call was refused by the scope (a Vertex model under ``google``).
+    Such a run fails instead of degrading (retrieval without reranking, without
+    enrichment, without documents). Anything else, a rejected project or
+    platform key for a provider the caller did not name included, keeps its
+    usual handling."""
+    return is_caller_key_rejection(exc)
 
 
 def reraise_caller_key_rejection(exc: BaseException) -> None:
