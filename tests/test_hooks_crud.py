@@ -2,6 +2,17 @@
 
 import pytest
 
+from tests.unit._outbound_helpers import PUBLIC_IP, install_fake_dns
+
+
+@pytest.fixture(autouse=True)
+def _test_hosts_resolve(monkeypatch):
+    # Saving an MCP server, hook or tool checks that its URL's host
+    # resolves to a public address; resolve this file's test hosts offline.
+    dns = install_fake_dns(monkeypatch)
+    for host in ("a.example", "b.example", "example.com", "ok.example"):
+        dns.add(host, PUBLIC_IP)
+
 
 class TestHookCRUD:
     def test_add_hook(self, client, mock_auth, auth_headers, test_agent):

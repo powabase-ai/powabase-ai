@@ -1,13 +1,22 @@
 """citation_mapping on agent MCP servers: set, read back, cleared, rejected."""
 
+import pytest
 from sqlalchemy import text
 
 from agentic_project_service.db import db
+from tests.unit._outbound_helpers import PUBLIC_IP, install_fake_dns
 
 MAPPING = {
     "search_items": {"items": "$.results[*]", "title": "name", "url": "link"},
     "stats": {"items": "none"},
 }
+
+
+@pytest.fixture(autouse=True)
+def _mcp_host_resolves(monkeypatch):
+    # Saving an MCP server checks its URL's host resolves to a public
+    # address; resolve the test host offline.
+    install_fake_dns(monkeypatch).add("mcp.example.com", PUBLIC_IP)
 
 
 def _create(client, auth_headers, agent_id, **extra):

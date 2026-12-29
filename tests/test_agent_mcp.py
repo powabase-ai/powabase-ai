@@ -2,8 +2,30 @@
 
 import uuid
 
+import pytest
 from agentic.mcp import McpError
 from agentic.mcp.types import McpToolInfo
+
+from tests.unit._outbound_helpers import PUBLIC_IP, install_fake_dns
+
+
+@pytest.fixture(autouse=True)
+def _test_hosts_resolve(monkeypatch):
+    # Saving an MCP server, hook or tool checks that its URL's host
+    # resolves to a public address; resolve this file's test hosts offline.
+    dns = install_fake_dns(monkeypatch)
+    for host in (
+        "a.example.com",
+        "authed.example.com",
+        "b.example.com",
+        "bad.example.com",
+        "good.example.com",
+        "mcp-github.example.com",
+        "mcp.example.com",
+        "new-url.example.com",
+        "other.example.com",
+    ):
+        dns.add(host, PUBLIC_IP)
 
 
 class TestMcpServerCRUD:
