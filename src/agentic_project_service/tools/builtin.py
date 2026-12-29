@@ -12,6 +12,7 @@ from urllib.parse import quote
 import litellm
 import psycopg
 import requests as http_requests
+from agentic.outbound import SSRFError, check_url
 from sqlalchemy import text
 from psycopg.types.json import Json, Jsonb
 from sqlalchemy.exc import DBAPIError
@@ -20,6 +21,7 @@ from ..services import agent_sql
 from ..services.agent_sql import AgentSqlRejected
 from ..services.external_api import firecrawl_api_base, parse_retry_after
 from ..services.llm_call import with_llm_key
+from ..services.outbound_urls import REFUSED_URL_MESSAGE, fetch, internal_url_error
 from ..services.run_provider_keys import reraise_caller_key_rejection
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import get_setting
@@ -676,17 +678,38 @@ def database_query_handler(arguments, context):
     return json.dumps(rows, default=str)[:50000]
 
 
+# The http_request tool returns at most this many characters of the body, so
+# it reads at most this many bytes (4 per character at most in UTF-8).
+_HTTP_REQUEST_MAX_CHARS = 10000
+_HTTP_REQUEST_MAX_BYTES = 4 * _HTTP_REQUEST_MAX_CHARS
+_HTTP_REQUEST_TIMEOUT_S = 30
+_HTTP_REQUEST_DEADLINE_S = 60
+
+
 def http_request_handler(arguments, context):
-    """Call an external HTTP API."""
+    """Call an external HTTP API.
+
+    The model chooses the URL, so the request goes through ``safe_request``:
+    only public addresses (or ones ``AGENTIC_OUTBOUND_ALLOW`` admits), pinned
+    to the address that was checked, and every redirect hop checked again.
+    The body is read only as far as the tool returns it, within a total
+    time limit. A body without a charset is decoded as UTF-8.
+    """
     try:
-        response = http_requests.request(
-            method=arguments.get("method", "GET"),
-            url=arguments["url"],
+        response = fetch(
+            arguments.get("method", "GET"),
+            arguments["url"],
             headers=arguments.get("headers"),
             json=arguments.get("body"),
-            timeout=30,
+            max_bytes=_HTTP_REQUEST_MAX_BYTES,
+            timeout=_HTTP_REQUEST_TIMEOUT_S,
+            deadline_s=_HTTP_REQUEST_DEADLINE_S,
+            log_label="http_request tool",
         )
-        return response.text[:10000]
+        return response.text[:_HTTP_REQUEST_MAX_CHARS]
+    except SSRFError:
+        # The same text whatever the reason; agentic logged the reason.
+        return json.dumps({"error": REFUSED_URL_MESSAGE})
     except Exception as e:
         return json.dumps({"error": str(e)})
 
@@ -1093,7 +1116,17 @@ def _is_direct_image_url(url: str) -> bool:
 
 
 def _analyze_single_image(image_url, model, timeout):
-    """Call vision LLM for a single image URL. Returns description or error placeholder."""
+    """Call vision LLM for a single image URL. Returns description or error placeholder.
+
+    The URL is the model's or a scraped page's choice, and for some providers
+    litellm downloads it from this process. It is checked here first (litellm
+    checks its own downloads too).
+    """
+    if not str(image_url).startswith("data:"):
+        try:
+            check_url(image_url, log_label="vision image")
+        except SSRFError:
+            return "[Image could not be analyzed]"
     try:
         with with_llm_key(model) as api_key:
             response = litellm.completion(
@@ -1127,6 +1160,13 @@ def web_scrape_handler(arguments, context):
     exclude_tags = arguments.get("exclude_tags")
     wait_for = arguments.get("wait_for")
     mobile = arguments.get("mobile", False)
+
+    # The model chooses the URL. Firecrawl fetches it from wherever it runs,
+    # which may be inside the operator's network, so an internal target is
+    # refused before it is sent. (An image URL is checked again, strictly,
+    # in _analyze_single_image.)
+    if internal_url_error(url, "url"):
+        return json.dumps({"error": REFUSED_URL_MESSAGE})
 
     # Direct image URL → skip Firecrawl, go straight to vision analysis
     if _is_direct_image_url(url):

@@ -209,7 +209,7 @@ class TestFloorBackfill:
             captured["final_top_k"] = final_top_k
             return results  # passthrough, no truncation
 
-        monkeypatch.setattr(ks, "_apply_reranking", fake_rerank)
+        monkeypatch.setattr(ks, "_try_reranking", fake_rerank)
         monkeypatch.setitem(
             ks.CHUNK_RETRIEVER_MAP,
             "vector_search",

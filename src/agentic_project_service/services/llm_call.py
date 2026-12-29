@@ -33,6 +33,7 @@ from .ai_provider_keys_resolver import (
     resolve_api_key_for_model,
 )
 from agentic.llm.provider_keys import scoped_key_for_model
+from agentic.outbound import check_model_identifier
 
 from . import billing_port as billing
 
@@ -83,7 +84,13 @@ def with_llm_key(model: str):
 
     Uses the ``cached_byok_resolver`` snapshot when set (per-task);
     otherwise reads from the DB per call (per-request semantics).
+
+    Raises ``UnsafeModelIdentifierError`` (a ``ValueError``) on entry when
+    ``model`` is a URL: a knowledge base's config chooses some of these models,
+    and litellm calls a model name such as ``huggingface/http://...`` as the
+    endpoint.
     """
+    check_model_identifier(model)
     # The run's caller's key, when it has one for this provider, wins outright
     # (services/run_provider_keys): the project's keys are not even read, so a
     # DB error there cannot fail a call that never needed them.

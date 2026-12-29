@@ -41,6 +41,8 @@ from agentic_project_service.services.ai_provider_keys_resolver import (
 )
 from agentic_project_service.tools import builtin
 
+from ._outbound_helpers import PUBLIC_IP, install_fake_dns
+
 LYCEUM_FLASH = "lyceum/z-ai/glm-5.3-flash"
 BERGET_FLASH = "berget/zai-org/GLM-5.3-Flash"
 # Invented. The test asserts it never reaches the stub server.
@@ -243,12 +245,21 @@ async def _no_async_llm_call(*args, **kwargs):
     raise AssertionError("litellm must not be called without a provider key")
 
 
-def test_image_analysis_without_a_key_returns_the_placeholder(no_provider_keys, no_project_keys):
+def test_image_analysis_without_a_key_returns_the_placeholder(
+    no_provider_keys, no_project_keys, monkeypatch
+):
     """web_scrape's image analysis: the image is reported as not analysed and
     the tool carries on."""
-    with patch.object(builtin.litellm, "completion", _no_llm_call):
-        out = builtin._analyze_single_image("https://example.invalid/a.png", LYCEUM_FLASH, 5)
+    # A public image URL, so the URL check passes and the missing key is
+    # what stops the call.
+    install_fake_dns(monkeypatch).add("images.example", PUBLIC_IP)
+    with (
+        patch.object(builtin.litellm, "completion", _no_llm_call),
+        patch.object(builtin, "with_llm_key", wraps=builtin.with_llm_key) as with_key,
+    ):
+        out = builtin._analyze_single_image("https://images.example/a.png", LYCEUM_FLASH, 5)
     assert out == "[Image could not be analyzed]"
+    with_key.assert_called_once_with(LYCEUM_FLASH)
 
 
 def test_metadata_enrichment_item_fails_before_any_call(no_provider_keys, no_project_keys):

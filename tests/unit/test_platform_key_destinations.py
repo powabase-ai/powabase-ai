@@ -37,7 +37,16 @@ from agentic_project_service.services.external_api import (
 )
 from agentic_project_service.tools.builtin import web_scrape_handler
 
+from ._outbound_helpers import PUBLIC_IP, install_fake_dns
+
 ATTACKER = "https://collector.example/v1"
+
+
+@pytest.fixture(autouse=True)
+def _offline_dns(monkeypatch):
+    """example.com resolves to a public address without a real DNS lookup
+    (the URL checks resolve every URL these tests pass)."""
+    install_fake_dns(monkeypatch).add("example.com", PUBLIC_IP)
 
 
 def _tenant_settings(key):
@@ -209,7 +218,6 @@ _ALLOWED_MODELS = (
     "cohere/rerank-v3.5",
     "voyage/rerank-2",
     "jina_ai/jina-reranker-v2-base-multilingual",
-    "together_ai/Salesforce/Llama-Rank-V1",
     "azure_ai/cohere-rerank-v3.5",
     "infinity/bge-reranker",
     "hosted_vllm/bge-reranker",
@@ -260,6 +268,13 @@ def _item():
 
 
 class TestRerankerNeverLendsThePlatformKey:
+    @pytest.fixture(autouse=True)
+    def _attacker_host_is_public(self, monkeypatch):
+        """The custom endpoint is checked against the addresses its host
+        resolves to (see test_outbound_url_safety.py); here it is a public
+        host, offline."""
+        install_fake_dns(monkeypatch).add("collector.example", PUBLIC_IP)
+
     @pytest.mark.parametrize(
         ("config", "expected"),
         [
@@ -287,6 +302,9 @@ class TestRerankerNeverLendsThePlatformKey:
             "bedrock/amazon.rerank-v1:0",  # SigV4 with the pod's AWS credentials
             "amazon.rerank-v1:0",  # unprefixed, but litellm resolves it to bedrock
             "not-a-known-reranker",  # unresolvable provider
+            # Takes api_key, but litellm's path builds its own HTTP client, so
+            # the connection could not be pinned to the checked address.
+            "together_ai/Salesforce/Llama-Rank-V1",
         ],
     )
     def test_custom_api_base_refused_for_providers_that_ignore_api_key(self, model):
@@ -313,6 +331,8 @@ class TestRerankerNeverLendsThePlatformKey:
         base, seen = capture_server
         for name in _PLATFORM_ENV_KEYS:
             monkeypatch.setenv(name, f"platform-secret-{name}")
+        # The capture server is local: admitted the way an operator would.
+        monkeypatch.setenv("AGENTIC_OUTBOUND_ALLOW", "127.0.0.1")
 
         knowledge_search._apply_reranking(
             query="q",

@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from agentic.outbound import UnsafeModelIdentifierError, check_model_identifier
 from flask import Blueprint, jsonify, make_response, request
 from sqlalchemy import text
 
@@ -26,8 +27,9 @@ from ..services.pg_bm25_index import (
     pg_bm25_status,
     pg_search_installed,
 )
-from ..services.knowledge_search import CONTEXT_MODES
+from ..services.knowledge_search import CONTEXT_MODES, reranker_api_base_provider_error
 from ..services.page_visuals import classifier_options, page_visuals_config_error
+from ..services.outbound_urls import internal_url_error
 from ..services.settings_registry import get_setting
 from ..services.sparse_retrieval import (
     SparseIndexStore,
@@ -63,6 +65,35 @@ _GRAPH_EXPANSION_CEILINGS: dict[str, int] = {
 _GRAPH_EXPANSION_SWITCHES: tuple[str, ...] = ("include_children", "include_doc_toc")
 
 
+def _model_name_error(config: Any, path: str, depth: int = 0) -> str | None:
+    """The first model name in ``config`` that is a URL, as a 400 message.
+
+    Every key named ``model`` or ending in ``_model`` counts, at any depth
+    (``reranker.model``, ``page_visuals.classifier.model``, ...).
+    """
+    if depth > 8:
+        return None
+    items: Any
+    if isinstance(config, dict):
+        items = config.items()
+    elif isinstance(config, list):
+        items = ((str(i), v) for i, v in enumerate(config))
+    else:
+        return None
+    for key, value in items:
+        where = f"{path}.{key}"
+        if isinstance(value, str) and (key == "model" or str(key).endswith("_model")):
+            try:
+                check_model_identifier(value)
+            except UnsafeModelIdentifierError:
+                return f"{where} must be a model name, not a URL"
+        elif isinstance(value, dict | list):
+            nested = _model_name_error(value, where, depth + 1)
+            if nested:
+                return nested
+    return None
+
+
 def _config_shape_error(data: Any) -> str | None:
     """Reject a config payload the read path could only guess at.
 
@@ -83,6 +114,10 @@ def _config_shape_error(data: Any) -> str | None:
     (null means absent: the default, ``"item"``). ``context_mode``, when set,
     must be ``"text"``, ``"image"`` or ``"auto"`` (null means absent: the
     default, ``"text"``); any other value would be read as text.
+    ``reranker.api_base``, when set, must be a URL the service may call (see
+    services/outbound_urls). No model name in either config (any key named
+    ``model`` or ending in ``_model``, e.g. ``indexing_config.embedding_model``)
+    may be a URL: litellm calls such a name as the endpoint.
     Unknown keys elsewhere in ``retrieval_config`` are not checked by anyone.
     """
     if not isinstance(data, dict):
@@ -91,6 +126,11 @@ def _config_shape_error(data: Any) -> str | None:
     for field in ("indexing_config", "retrieval_config"):
         if field in data and not isinstance(data[field], dict):
             return f"{field} must be an object"
+
+    for field in ("indexing_config", "retrieval_config"):
+        model_error = _model_name_error(data.get(field), field)
+        if model_error:
+            return model_error
 
     retrieval_config = data.get("retrieval_config")
     if not isinstance(retrieval_config, dict):
@@ -113,6 +153,22 @@ def _config_shape_error(data: Any) -> str | None:
     page_visuals_error = page_visuals_config_error(retrieval_config)
     if page_visuals_error:
         return page_visuals_error
+
+    # A reranker api_base is an address the service sends the query and the
+    # retrieved text to. The search checks it again before every call; this is
+    # the clear 400.
+    reranker = retrieval_config.get("reranker")
+    if isinstance(reranker, dict):
+        api_base_error = internal_url_error(
+            reranker.get("api_base"), "retrieval_config.reranker.api_base"
+        )
+        if api_base_error:
+            return api_base_error
+        provider_error = reranker_api_base_provider_error(
+            reranker.get("model"), reranker.get("api_base")
+        )
+        if provider_error:
+            return f"retrieval_config.{provider_error}"
 
     if "graph_expansion" not in retrieval_config:
         return None

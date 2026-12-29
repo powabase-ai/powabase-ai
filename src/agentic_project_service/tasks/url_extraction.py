@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timezone
 
 import httpx
+from agentic.outbound import SSRFError, UnresolvableHostError, check_url
+
 from ..celery import celery_app
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from sqlalchemy import text
@@ -18,6 +20,12 @@ from sqlalchemy import text
 from ..db import AI_SCHEMA, db
 from ..services import billing_port as billing
 from ..services.external_api import PERMANENT_STATUSES, firecrawl_api_base, parse_retry_after
+from ..services.outbound_urls import (
+    REFUSED_URL_MESSAGE,
+    BodyDeadlineExceeded,
+    fetch,
+    host_of,
+)
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import get_setting
 from ..services.storage import (
@@ -146,6 +154,33 @@ def extract_url_source(
             return {"status": "skipped", "reason": "already_extracted"}
 
         update_source_status(source_id, "extracting", celery_task_id=task_id)
+
+        # The URL was checked when it was imported, but a re-extract reads it
+        # back from the source row, which the project can write. Firecrawl
+        # fetches it from wherever Firecrawl runs, which may be inside the
+        # operator's network, so it is checked again before every hand-off.
+        # A host that does not resolve may be a passing DNS failure: that is
+        # retried like any transient error before the source fails.
+        url_label = f"url extraction, source {source_id}"
+        try:
+            check_url(url, log_label=url_label)
+        except UnresolvableHostError as e:
+            used = counts.get("transient", 0)
+            if used < TRANSIENT_MAX_RETRIES:
+                logger.warning(
+                    "URL extraction for source %s: host does not resolve, re-queueing", source_id
+                )
+                counts["transient"] = used + 1
+                raise self.retry(exc=e, kwargs=_requeue_kwargs()) from e
+            update_source_status(
+                source_id, "failed", REFUSED_URL_MESSAGE, task_id, error_code="permanent"
+            )
+            return {"status": "error", "source_id": source_id, "error": REFUSED_URL_MESSAGE}
+        except SSRFError:
+            update_source_status(
+                source_id, "failed", REFUSED_URL_MESSAGE, task_id, error_code="permanent"
+            )
+            return {"status": "error", "source_id": source_id, "error": REFUSED_URL_MESSAGE}
 
         firecrawl_key = os.environ.get("FIRECRAWL_API_KEY", "")
         if not firecrawl_key:
@@ -304,44 +339,64 @@ def extract_url_source(
             if len(image_urls) >= max_images:
                 break
 
-        with httpx.Client(timeout=10) as img_client:
-            for i, img_url in enumerate(image_urls):
-                try:
-                    img_resp = img_client.get(img_url, follow_redirects=True)
-                    img_resp.raise_for_status()
+        # Counted, so a page whose images were all refused or failed says so
+        # in one log line.
+        refused_images = skipped_images = failed_images = 0
+        for i, img_url in enumerate(image_urls):
+            try:
+                downloaded = _download_image(
+                    img_url, max_image_bytes, log_label=f"page image, source {source_id}"
+                )
+                if downloaded is None:
+                    skipped_images += 1
+                    continue
+                img_bytes, ct = downloaded
 
-                    if len(img_resp.content) > max_image_bytes:
-                        logger.warning(
-                            "Image too large (%d bytes), skipping: %s",
-                            len(img_resp.content),
-                            img_url,
-                        )
-                        continue
+                ext = _guess_image_ext(ct, img_url)
+                img_filename = f"image_page1_{i}.{ext}"
+                img_path = get_derivative_storage_path(source_id, "image", img_filename)
 
-                    ct = img_resp.headers.get("content-type")
-                    ext = _guess_image_ext(ct, img_url)
-                    img_filename = f"image_page1_{i}.{ext}"
-                    img_path = get_derivative_storage_path(source_id, "image", img_filename)
+                content_type = ct.split(";")[0].strip() if ct else f"image/{ext}"
+                img_full = storage.upload(
+                    bucket_id=bucket_id,
+                    path=img_path,
+                    file_data=img_bytes,
+                    content_type=content_type,
+                )
 
-                    content_type = ct.split(";")[0].strip() if ct else f"image/{ext}"
-                    img_full = storage.upload(
-                        bucket_id=bucket_id,
-                        path=img_path,
-                        file_data=img_resp.content,
-                        content_type=content_type,
-                    )
+                derivatives.setdefault("image", []).append(
+                    {
+                        "storage_path": img_full,
+                        "format": ext,
+                        "page": 1,
+                        "metadata": {"original_url": img_url},
+                    }
+                )
 
-                    derivatives.setdefault("image", []).append(
-                        {
-                            "storage_path": img_full,
-                            "format": ext,
-                            "page": 1,
-                            "metadata": {"original_url": img_url},
-                        }
-                    )
-
-                except Exception:
-                    logger.warning("Failed to download image %s", img_url, exc_info=True)
+            except SoftTimeLimitExceeded:
+                # The task's time limit: handled below, never one image's failure.
+                raise
+            except SSRFError:
+                refused_images += 1  # agentic logged the reason
+            except Exception as e:  # noqa: BLE001 - one image never fails the page
+                failed_images += 1
+                logger.warning(
+                    "Failed to download an image of source %s from host %r: %s",
+                    source_id,
+                    host_of(img_url),
+                    type(e).__name__,
+                )
+        if refused_images or skipped_images or failed_images:
+            logger.info(
+                "Source %s: %d of %d page images not stored (%d refused, %d too large or "
+                "too slow, %d failed)",
+                source_id,
+                refused_images + skipped_images + failed_images,
+                len(image_urls),
+                refused_images,
+                skipped_images,
+                failed_images,
+            )
 
         # 6. Update source name to page title if available
         if page_title:
@@ -488,6 +543,44 @@ def extract_url_source(
         logger.exception("URL extraction failed for source %s", source_id)
         update_source_status(source_id, "failed", str(e), task_id, error_code="internal")
         return {"status": "error", "source_id": source_id, "error": str(e)}
+
+
+# Per image: 10 s for each wait for bytes, 30 s for the whole download.
+_IMAGE_TIMEOUT_S = 10
+_IMAGE_DEADLINE_S = 30
+
+
+def _download_image(
+    url: str, max_bytes: int, *, log_label: str | None = None
+) -> tuple[bytes, str | None] | None:
+    """Download an image the scraped page links to: ``(body, content type)``,
+    or None when it is larger than ``max_bytes`` or takes longer than
+    ``_IMAGE_DEADLINE_S`` in all.
+
+    The page's author chooses the URL and any redirect it answers with, and the
+    body is stored where the project can read it. So the request goes through
+    ``safe_request``: only public addresses (or ones AGENTIC_OUTBOUND_ALLOW
+    admits), pinned to the checked address, every redirect hop checked. The
+    body is streamed and reading stops at ``max_bytes``. A refused URL raises
+    ``SSRFError``.
+    """
+    try:
+        image = fetch(
+            "GET",
+            url,
+            max_bytes=max_bytes,
+            timeout=_IMAGE_TIMEOUT_S,
+            deadline_s=_IMAGE_DEADLINE_S,
+            log_label=log_label,
+        )
+    except BodyDeadlineExceeded:
+        logger.warning("Image download took over %d s, skipping", _IMAGE_DEADLINE_S)
+        return None
+    image.raise_for_status()
+    if not image.complete:
+        logger.warning("Image too large (over %d bytes), skipping", max_bytes)
+        return None
+    return image.body, image.content_type
 
 
 def _strip_markdown_to_text(md: str) -> str:

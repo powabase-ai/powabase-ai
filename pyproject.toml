@@ -90,7 +90,7 @@ dependencies = [
     # settings read use.
     # The per-run provider keys (services/run_provider_keys.py) need
     # agentic.llm.provider_keys, released in 0.13.0.
-    "powabase-agentic[rerankers]>=0.13.0",
+    "powabase-agentic[rerankers]>=0.14.0",
     "pglast>=8.4",
 ]
 

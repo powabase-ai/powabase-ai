@@ -43,6 +43,7 @@ from ..auth import (
 )
 from ..db import db, AI_SCHEMA
 from ..services import billing_port as billing
+from ..services.outbound_urls import internal_url_error
 from ..services.llm_availability import check_model_available
 from ..services.run_gate import admit_run, current_slot
 from ..services.run_lifetime import RunLifetime, start_carried_on
@@ -906,6 +907,9 @@ def add_mcp_server(agent_id: str):
     url = data.get("url")
     if not name or not url:
         return jsonify({"error": "name and url are required"}), 400
+    url_error = internal_url_error(url, "url")
+    if url_error:
+        return jsonify({"error": url_error}), 400
 
     citation_mapping = data.get("citation_mapping")
     mapping_error = citation_mapping_error(citation_mapping)
@@ -983,6 +987,11 @@ def update_mcp_server(agent_id: str, server_id: str):
     data = request.get_json()
     if not data:
         return jsonify({"error": "No data provided"}), 400
+
+    if "url" in data:
+        url_error = internal_url_error(data["url"], "url")
+        if url_error:
+            return jsonify({"error": url_error}), 400
 
     if "citation_mapping" in data:
         mapping_error = citation_mapping_error(data["citation_mapping"])
@@ -1104,6 +1113,10 @@ def add_agent_hook(agent_id: str):
             ),
             400,
         )
+    if hook_type == "http":
+        url_error = internal_url_error(config.get("url"), "config.url")
+        if url_error:
+            return jsonify({"error": url_error}), 400
     if hook_type in BLOCKING_ONLY_HOOK_TYPES and event in NON_BLOCKING_HOOK_EVENTS:
         # A rule/approval hook's only effect is blocking, and these events cannot
         # block per the documented contract — the executor discards it. Don't

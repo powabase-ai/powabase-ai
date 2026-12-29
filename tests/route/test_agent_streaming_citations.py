@@ -9,6 +9,7 @@ does before running each tool.
 """
 
 import json
+import socket
 import uuid
 
 import pytest
@@ -145,6 +146,21 @@ def fake_mcp(mocker):
     mocker.patch(
         "agentic.mcp.client.call_mcp_tool", side_effect=lambda **kw: results[kw["tool_name"]]
     )
+
+
+@pytest.fixture(autouse=True)
+def _mcp_host_resolves(monkeypatch):
+    """mcp.example.com resolves to a public address, offline: saving an MCP
+    server checks its URL, and a host that does not resolve is refused. Every
+    other name (the test database's) resolves as usual."""
+    real = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host in ("mcp.example.com", b"mcp.example.com"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port or 443))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
 
 
 def _add_mcp_server(client, auth_headers, agent_id, mapping):

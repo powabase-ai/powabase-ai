@@ -226,6 +226,100 @@ bears the service role key is then decoded as an end-user token and answers
 `401` (it has no `authenticated` audience); the management routes are
 unreachable.
 
+### Outbound URLs
+
+URLs that a project, its end users or a model choose may only reach public
+addresses. Private, loopback, link-local, shared (`100.64.0.0/10`) and other
+non-public addresses are refused. So is a host that does not resolve, and a
+URL that HTTP clients could read in different ways (one with a backslash, a
+control character or whitespace).
+
+How a URL is checked depends on who makes the request:
+
+- **Requests the service makes itself** are pinned. The host is resolved
+  once, every address must be public, the connection goes only to an address
+  that was checked, and every redirect is checked the same way. They do not
+  use `HTTP_PROXY`/`HTTPS_PROXY`. These are the `http_request` tool, the crawl
+  and sitemap fetches of URL import, the images of imported pages, and (in
+  agentic) custom tools, HTTP hooks, MCP servers and workflow API call blocks.
+- **A knowledge base's reranker `api_base`** is called by litellm, through an
+  HTTP client that agentic pins the same way: no redirect is followed and no
+  proxy is used. Only providers whose litellm path takes that client get a
+  custom `api_base` (agentic's `PINNABLE_RERANK_PROVIDERS`); the others (for
+  example `together_ai`, `bedrock`, `watsonx`) are refused one.
+- **URLs handed to another service are checked, not pinned.** The page URLs
+  of the `web_scrape` tool and of URL import are fetched by Firecrawl, and an
+  image URL by the vision model's provider (litellm checks its own image
+  downloads). The service checks each URL right before it hands it over, but
+  it cannot stop the other service from following a redirect.
+
+Every refusal shows the same message to the model, the API caller or the end
+user: "This URL can't be reached: its host does not resolve to a public
+address." A different message for an internal host and for a host that does
+not exist would let a project find out which internal names exist. The reason
+is logged once, at `WARNING`, with the host but never the path or query.
+
+When a URL is saved:
+
+- An MCP server `url`, an HTTP hook `config.url`, a custom tool
+  `config.endpoint` and a knowledge base's reranker `api_base` are checked:
+  a refused URL answers `400`.
+- A workflow API call block URL is not checked when the workflow is saved;
+  it is checked every time the block runs.
+- URL import (`urls` mode) skips a refused URL and says how many it skipped
+  (`"skipped"` in the response); `400` when none is left. In `crawl` and
+  `sitemap` mode a refused start URL, or one that redirects to a refused
+  address, answers `400`.
+
+The service also reads these responses within limits: the `http_request`
+tool reads at most 40 kB (it returns 10,000 characters), a crawled page at most
+10 MiB, a sitemap at most 50 MiB, a page image at most the image size setting,
+and each one within a total time limit. Text without a charset is read as
+UTF-8.
+
+To let these URLs reach services of your own on an internal network, set
+`AGENTIC_OUTBOUND_ALLOW` on the API and worker containers: comma-separated
+networks or addresses (CIDR) and exact host names, e.g.
+`AGENTIC_OUTBOUND_ALLOW=my-mcp-server,10.0.5.0/24`. A host name listed there is
+admitted whatever it resolves to, so list only names you control. It is empty by
+default and applies to the whole deployment, redirect targets included.
+Addresses the service is configured with (`SUPABASE_URL`, provider APIs,
+`FIRECRAWL_API_BASE`, `CODE_SANDBOX_URL`) are not affected.
+
+Endpoints of document extraction providers are operator configuration only:
+`PADDLEOCR_BASE_URL`, `LIGHTON_BASE_URL` and `LLAMAPARSE_BASE_URL` (env). agentic
+would also read them from the provider-key list as `<name>_base_url`, so the
+service never passes such a row on: a `<name>_base_url` row in
+`ai.ai_provider_keys` is ignored with a warning.
+
+A model name is not a URL: litellm calls some model names as the endpoint
+(`huggingface/http://...`). Saving a knowledge base whose config has a model
+name containing `://` answers `400`, and such a name is refused again right
+before it is used.
+
+A workflow code block runs its Python inside the service process, and the
+`code_execute` tool runs code in the sandbox at `CODE_SANDBOX_URL`. URL checks
+cannot limit what such code connects to: restrict their network at the
+deployment.
+
+### Workflow code blocks
+
+Workflow code blocks are off unless `AGENTIC_CODE_BLOCKS_ENABLED` is set to
+`1`, `true`, `yes` or `on` (any case) on the API and worker containers; unset or
+any other value leaves them off. A code block runs its Python inside the service
+process with `exec()`. Its restrictions (a reduced set of builtins, a check for
+dunder names, an import allowlist only when the block sets one) are not a
+security boundary: the code can read the process's environment, including every
+key the service holds, run commands and read files as the process user, and
+reach whatever network the service can. Enable code blocks only where everyone
+who can write a workflow is trusted with the service process itself, or where
+that process runs in an isolated sandbox.
+
+While they are off, the workflow Copilot does not offer code blocks, and it
+refuses a change that would add one. A workflow that already has one can still
+be saved, but its run fails at that block with an error saying code blocks are
+disabled on this deployment.
+
 ### What an agent's tools can reach
 
 An agent's `database_query`, `database_write`, `storage_read` and
@@ -291,6 +385,55 @@ used from a tool). Each `/`-separated part of a path must be a name: not empty,
 `.` or `..`, and without `%`, `\`, `?`, `#` or control characters. The internal
 `sources` bucket, which holds the original files of ingested sources, is never
 reachable from a tool.
+
+## Upgrade notes
+
+### 0.25.0
+
+These changes can break an existing setup. Set both variables named below on
+the API **and** the worker containers. Before you deploy, look for saved URLs
+that point at internal services (`ai.tools.config->>'endpoint'`,
+`ai.agent_mcp_servers.url`, `ai.hooks.config->>'url'`, a knowledge base's
+`retrieval_config->'reranker'->>'api_base'`) and list the ones you mean in
+`AGENTIC_OUTBOUND_ALLOW`.
+
+- **Workflow code blocks are off by default.** Set
+  `AGENTIC_CODE_BLOCKS_ENABLED=true` to keep running them (only where the code
+  is trusted, see above). While they are off, a workflow run fails at a code
+  block, and the Copilot refuses to add one.
+- **Internal URLs are refused.** Tools, hooks, MCP servers, workflow API call
+  blocks, URL import and a reranker `api_base` can no longer reach private,
+  loopback, link-local or other non-public addresses, directly, through a
+  redirect or through DNS. A saved URL of that kind starts failing at run time
+  (URL import skips it). List internal services you call on purpose in
+  `AGENTIC_OUTBOUND_ALLOW`.
+- **A host that does not resolve is refused when it is saved** (`400`), the
+  same way as an internal one.
+- **One message for every refused URL.** Tools, API errors and source errors
+  show "This URL can't be reached: its host does not resolve to a public
+  address." instead of "URL blocked: ..."; the reason is in the log.
+- **These requests ignore `HTTP_PROXY`/`HTTPS_PROXY`.** A deployment that can
+  reach the internet only through a proxy can no longer reach these URLs.
+- **An HTTP hook on an event that can block denies when its URL is refused.**
+  Before, the action went ahead. Hooks on `PostToolUse` and `OnRunComplete`
+  still fail open.
+- **URL import:** a crawl or sitemap whose start URL redirects to a refused
+  address answers `400` and imports nothing; the `urls` mode response has a
+  `skipped` count when it skipped URLs.
+- **A reranker `api_base` follows no redirect**, and providers whose request
+  cannot be pinned (`together_ai` among them) are refused a custom
+  `api_base` (`400` when a knowledge base is saved; search keeps the
+  first-stage order for a row that already has one). Reranking that did not happen is no longer charged as a
+  `reranker_call`.
+- **A knowledge base model name containing `://` is refused** (`400` when
+  saved; indexing and search fail for a row that already has one).
+- **`<name>_base_url` rows in `ai.ai_provider_keys` are ignored.** Set
+  `PADDLEOCR_BASE_URL`, `LIGHTON_BASE_URL` or `LLAMAPARSE_BASE_URL` in the
+  environment instead.
+- **Response limits:** the `http_request` tool reads at most 40 kB, URL
+  import at most 10 MiB per page and 50 MiB per sitemap, each within a total
+  time limit.
+- Requires `powabase-agentic` 0.14.0.
 
 ## API Endpoints
 

@@ -1,7 +1,9 @@
 """Tool entities: tools the supervisor of an orchestration calls itself."""
 
 import json
+import socket
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 import responses
@@ -28,6 +30,21 @@ def _llm_ready(monkeypatch):
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+
+
+def _endpoint_resolves_publicly(monkeypatch):
+    """The test endpoint does not resolve, and a custom tool's request is
+    checked against the addresses its host resolves to (the URL check is not
+    under test here). Resolve it to a public address; ``responses`` answers the
+    request, so nothing connects to it."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host == urlsplit(ENDPOINT).hostname:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
 
 
 def _create_tool(app, name="lookup_order"):
@@ -339,7 +356,7 @@ class TestTheSupervisorCallsItsTools:
         orch_id = _create_orchestration(app, "supervisor", [_create_agent(app, "Alpha")])
         _insert_tool_entity(app, orch_id, _create_tool(app))
         responses.add(responses.POST, ENDPOINT, json={"status": "shipped"}, status=200)
-        monkeypatch.setattr("agentic.agent.url_validation.validate_url", lambda url: None)
+        _endpoint_resolves_publicly(monkeypatch)
         calls = {"n": 0}
 
         def completion(**kwargs):
@@ -368,8 +385,7 @@ class TestTheSupervisorCallsItsTools:
         orch_id = _create_orchestration(app, "supervisor", [_create_agent(app, "Alpha")])
         assert _add(client, auth_headers, orch_id, "tool", _create_tool(app)).status_code == 201
         responses.add(responses.POST, ENDPOINT, json={"status": "shipped"}, status=200)
-        # The test endpoint does not resolve; the URL check is not under test.
-        monkeypatch.setattr("agentic.agent.url_validation.validate_url", lambda url: None)
+        _endpoint_resolves_publicly(monkeypatch)
         calls = {"n": 0}
 
         def completion(**kwargs):

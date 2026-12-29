@@ -367,6 +367,11 @@ class TestRunCopilotChat:
     test_agent_block_execute_passes_api_key_to_agent (commit b4c439e4).
     """
 
+    @pytest.fixture(autouse=True)
+    def _code_blocks_enabled(self, monkeypatch):
+        # SYSTEM_PROMPT is the prompt with code blocks enabled.
+        monkeypatch.setenv("AGENTIC_CODE_BLOCKS_ENABLED", "true")
+
     @patch("agentic_project_service.services.copilot.Agent")
     @patch("agentic_project_service.services.copilot.get_copilot_model")
     def test_creates_agent_with_correct_params(

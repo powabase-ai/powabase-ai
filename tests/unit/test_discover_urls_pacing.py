@@ -1,8 +1,23 @@
 """_discover_urls_crawl skips Firecrawl /map when the limiter denies."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 import agentic_project_service.routes.sources as sources_mod
+
+from ._outbound_helpers import PUBLIC_IP, install_fake_dns
+
+
+@pytest.fixture(autouse=True)
+def _dns(monkeypatch):
+    """example.com resolves to a public address without a real DNS lookup."""
+    install_fake_dns(monkeypatch).add("example.com", PUBLIC_IP)
+
+
+def _page(html):
+    return SimpleNamespace(text=html, raise_for_status=lambda: None)
 
 
 def _settings(key):
@@ -32,14 +47,13 @@ def test_denied_limiter_skips_map_and_uses_fallback(monkeypatch):
             calls.append(("post", url))
             raise AssertionError("must not call Firecrawl /map when denied")
 
-        def get(self, url, **kw):
-            calls.append(("get", url))
-            r = MagicMock()
-            r.raise_for_status.return_value = None
-            r.text = '<a href="https://example.com/page1">x</a>'
-            return r
+    def fake_fetch(method, url, **kw):
+        calls.append((method.lower(), url))
+        return _page('<a href="https://example.com/page1">x</a>')
 
     monkeypatch.setattr(sources_mod.httpx, "Client", FakeClient)
+    # The HTML fallback fetches the tenant's URL through the checked request.
+    monkeypatch.setattr(sources_mod, "fetch", fake_fetch)
     urls = sources_mod._discover_urls_crawl("https://example.com", 10)
     assert ("get", "https://example.com") in calls
     assert all(kind != "post" for kind, _ in calls)
@@ -98,13 +112,11 @@ def test_map_auth_failure_logs_error(monkeypatch, caplog):
                 response=type("R", (), {"status_code": 401})(),
             )
 
-        def get(self, url, **kw):
-            r = MagicMock()
-            r.raise_for_status.return_value = None
-            r.text = '<a href="https://example.com/page1">x</a>'
-            return r
+    def fake_fetch(method, url, **kw):
+        return _page('<a href="https://example.com/page1">x</a>')
 
     monkeypatch.setattr(sources_mod.httpx, "Client", FakeClient)
+    monkeypatch.setattr(sources_mod, "fetch", fake_fetch)
     urls = sources_mod._discover_urls_crawl("https://example.com", 10)
     assert "https://example.com/page1" in urls  # fallback still works
     assert any(r.levelname == "ERROR" for r in caplog.records), (

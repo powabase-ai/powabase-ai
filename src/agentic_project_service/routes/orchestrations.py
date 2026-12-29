@@ -45,6 +45,7 @@ from ..models.tenant import (
     Tool as ToolModel,
 )
 from ..services import billing_port as billing
+from ..services.outbound_urls import internal_url_error
 from ..services.ai_provider_keys_resolver import ProviderKeyDecryptDropped, ProviderKeyMissing
 from ..services.citation_registry import (
     CitationRegistry,
@@ -721,6 +722,10 @@ def add_orchestration_hook(orch_id):
             ),
             400,
         )
+    if hook_type == "http":
+        url_error = internal_url_error(config.get("url"), "config.url")
+        if url_error:
+            return jsonify({"error": url_error}), 400
     if hook_type == "approval":
         # Orchestrations have no run registry / approve endpoint, so an approval
         # hook would emit approval_requested, block on the decision wait, time

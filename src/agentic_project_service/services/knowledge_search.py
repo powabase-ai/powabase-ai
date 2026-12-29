@@ -22,6 +22,8 @@ from agentic.knowledge.model_config import (
     QUERY_ENRICHMENT_DEFAULT_MODEL,
     RERANKER_CANDIDATE_COUNT,
 )
+from agentic.knowledge.reranker.litellm import PINNABLE_RERANK_PROVIDERS
+from agentic.outbound import OUTBOUND_ALLOW_ENV, SSRFError, check_model_identifier, check_url
 
 from . import billing_port as billing
 from .base_vector_store import BasePgVectorStore
@@ -163,7 +165,16 @@ def query_embedding_key_kwargs(embedding_model: str) -> dict[str, str]:
     except inside a run whose caller supplied a key for the model's provider
     (services/run_provider_keys): that key is passed, and the platform's key
     is never used for that provider in the run.
+
+    Every query-embedding call asks for this right before it calls litellm,
+    so the model name is checked here too: the knowledge base's
+    ``indexing_config`` chooses it, and litellm calls a model name that is a
+    URL (e.g. ``huggingface/http://...``) as the endpoint.
+
+    Raises:
+        UnsafeModelIdentifierError: (a ``ValueError``) the model name is a URL.
     """
+    check_model_identifier(embedding_model)
     key = scoped_key_for_model(embedding_model)
     return {"api_key": key} if key is not None else {}
 
@@ -292,29 +303,17 @@ def _post_retrieval_charge(action: str, request_id: str, *, quantity: int = 1) -
 # ``api_key`` (vLLM's convention for an endpoint that takes none).
 _NO_PLATFORM_KEY = "EMPTY"
 
-# litellm rerank providers that authenticate with the ``api_key`` argument, so
-# the placeholder above replaces any env key. Others ignore ``api_key`` and fall
-# back to ambient credentials -- ``watsonx`` reads WATSONX_* env vars, ``bedrock``
-# signs with the pod's AWS credentials -- and would send those to a custom
-# ``api_base``. Matched on the provider litellm resolves, not the model prefix:
-# an unprefixed ``amazon.rerank-v1:0`` resolves to bedrock.
-_CUSTOM_API_BASE_PROVIDERS = frozenset(
-    {
-        "azure_ai",
-        "cohere",
-        "dashscope",
-        "deepinfra",
-        "fireworks_ai",
-        "hosted_vllm",
-        "huggingface",
-        "infinity",
-        "jina_ai",
-        "litellm_proxy",
-        "nvidia_nim",
-        "together_ai",
-        "voyage",
-    }
-)
+# litellm rerank providers that may be given a custom ``api_base``: agentic's
+# list of the providers whose litellm path sends through the HTTP client it is
+# given, so LiteLLMReranker can pin the connection to the checked address.
+# litellm's ``together_ai`` path builds its own client, so it is not on it.
+# Each of them also authenticates with the ``api_key`` argument, so the
+# placeholder above replaces any env key; providers that ignore ``api_key``
+# fall back to ambient credentials -- ``watsonx`` reads WATSONX_* env vars,
+# ``bedrock`` signs with the pod's AWS credentials -- and would send those to
+# a custom ``api_base``. Matched on the provider litellm resolves, not the
+# model prefix: an unprefixed ``amazon.rerank-v1:0`` resolves to bedrock.
+_CUSTOM_API_BASE_PROVIDERS = PINNABLE_RERANK_PROVIDERS
 
 
 def _rerank_provider(model: str, api_base: str) -> str | None:
@@ -327,6 +326,24 @@ def _rerank_provider(model: str, api_base: str) -> str | None:
         return None
 
 
+def reranker_api_base_provider_error(model: Any, api_base: Any) -> str | None:
+    """Why ``model`` may not be given the custom ``api_base``, or None.
+
+    For a clear 400 when a knowledge base is saved; the same rule is applied
+    again right before each search (``_litellm_reranker_credentials``).
+    ZeroEntropy models (``zerank*``) do not use an ``api_base``.
+    """
+    if not api_base or not isinstance(model, str) or not model or model.startswith("zerank"):
+        return None
+    provider = _rerank_provider(model, api_base)
+    if provider in _CUSTOM_API_BASE_PROVIDERS:
+        return None
+    return (
+        f"reranker api_base is not supported for provider {provider!r}; "
+        f"use one of {sorted(_CUSTOM_API_BASE_PROVIDERS)}"
+    )
+
+
 def _litellm_reranker_credentials(model: str, reranker_config: dict) -> dict[str, str | None]:
     """``api_key`` / ``api_base`` for a LiteLLMReranker built from a reranker config.
 
@@ -336,21 +353,29 @@ def _litellm_reranker_credentials(model: str, reranker_config: dict) -> dict[str
     ...) -- and would send it to whatever ``api_base`` the tenant chose. So a
     custom ``api_base`` without a key gets a placeholder key, never the env one,
     and a custom ``api_base`` is refused for a provider that ignores ``api_key``.
-    A keyless self-hosted endpoint still works.
+    A keyless endpoint at a public address still works; one at an internal
+    address works only when AGENTIC_OUTBOUND_ALLOW admits it.
+
+    The request itself is made by agentic's ``LiteLLMReranker``: with a custom
+    ``api_base`` it gives litellm an HTTP client that connects only to the
+    address it checked, follows no redirect and uses no proxy.
 
     Raises:
         ValueError: a custom ``api_base`` with a provider not known to take its
-            key from ``api_key``. ``_apply_reranking`` then skips reranking.
+            key from ``api_key``; ``SSRFError`` (a ``ValueError``) for one
+            that is refused (an internal address, a host that does not
+            resolve, a malformed URL). ``_apply_reranking`` then skips
+            reranking.
     """
     api_key = reranker_config.get("api_key") or None
     api_base = reranker_config.get("api_base") or None
     if api_base:
-        provider = _rerank_provider(model, api_base)
-        if provider not in _CUSTOM_API_BASE_PROVIDERS:
-            raise ValueError(
-                f"reranker api_base is not supported for provider {provider!r}; "
-                f"use one of {sorted(_CUSTOM_API_BASE_PROVIDERS)}"
-            )
+        # Checked here first, for a refusal before anything else is built;
+        # LiteLLMReranker checks it again and pins the connection.
+        check_url(api_base, log_label="reranker api_base")
+        provider_error = reranker_api_base_provider_error(model, api_base)
+        if provider_error:
+            raise ValueError(provider_error)
         if not api_key:
             api_key = _NO_PLATFORM_KEY
     return {"api_key": api_key, "api_base": api_base}
@@ -392,10 +417,8 @@ def _apply_reranking(
     Instantiates the appropriate reranker based on model name, re-scores
     all results, and returns the top `final_top_k` items.
 
-    On any failure, logs an error and falls back to the original results
-    truncated to `final_top_k` (search never breaks due to reranker issues),
-    except in a run on its caller's keys whose key the provider rejected:
-    that fails the run (services/run_provider_keys).
+    On any failure, falls back to the original results truncated to
+    `final_top_k` (see ``_try_reranking``).
 
     Args:
         query: The search query (may be enriched/reformulated).
@@ -406,12 +429,52 @@ def _apply_reranking(
     Returns:
         Re-scored list of RetrievedItem, truncated to final_top_k.
     """
+    reranked = _try_reranking(query, results, reranker_config, final_top_k)
+    return results[:final_top_k] if reranked is None else reranked
+
+
+def _rerank_and_charge(
+    query: str,
+    results: list[RetrievedItem],
+    reranker_config: dict[str, Any],
+    final_top_k: int,
+    request_id: str,
+) -> list[RetrievedItem]:
+    """Rerank ``results`` for a search, charging ``reranker_call`` only when
+    the reranker answered. When it did not, the first-stage order is kept,
+    cut to ``final_top_k``, and nothing is charged."""
+    _bill_retrieval_action("reranker_call", request_id)
+    reranked = _try_reranking(
+        query=query, results=results, reranker_config=reranker_config, final_top_k=final_top_k
+    )
+    if reranked is None:
+        return results[:final_top_k]
+    _post_retrieval_charge("reranker_call", request_id)
+    return reranked
+
+
+def _try_reranking(
+    query: str,
+    results: list[RetrievedItem],
+    reranker_config: dict[str, Any],
+    final_top_k: int,
+) -> list[RetrievedItem] | None:
+    """Rerank ``results``: the top ``final_top_k`` re-scored items, or None
+    when reranking did not happen.
+
+    It does not happen when there is nothing to rerank, no model, or any
+    failure: search never breaks on a reranker problem. A refused
+    ``api_base`` logs no error (agentic logs one WARNING for the refusal); any
+    other failure logs the error. The
+    exception is a run on its caller's keys whose key the provider rejected:
+    that fails the run (services/run_provider_keys).
+    """
     if not results:
-        return results
+        return None
 
     model = reranker_config.get("model", "")
     if not model:
-        return results[:final_top_k]
+        return None
 
     try:
         # Route to the correct reranker backend
@@ -480,13 +543,25 @@ def _apply_reranking(
         )
         return reranked_items
 
+    except SSRFError:
+        # The knowledge base's reranker api_base is refused: agentic logged
+        # the reason once, at WARNING, naming AGENTIC_OUTBOUND_ALLOW. Expected
+        # for every search until the config or the allowlist changes, so no
+        # traceback here.
+        logger.info(
+            "Reranking skipped: the reranker api_base of model %r is refused; "
+            "keeping the original ordering (see %s)",
+            model,
+            OUTBOUND_ALLOW_ENV,
+        )
+        return None
     except Exception as e:
         # A run on its caller's keys fails on a rejected key (no fallback).
         reraise_caller_key_rejection(e)
         logger.exception(
             f"Reranking failed with model '{model}', falling back to original ordering"
         )
-        return results[:final_top_k]
+        return None
 
 
 def _run_vector_search(
@@ -839,18 +914,17 @@ async def _aexecute_retrieval_pipeline(
         _post_retrieval_charge("metadata_enrichment", rid)
 
     if use_reranker and results:
-        _bill_retrieval_action("reranker_call", rid)
         # When per-source limits are active the reranker must only reorder, not
         # truncate — apply_source_limits performs the final cut below, and the
         # merged floor items must survive reranking.
         rerank_top_k = len(results) if has_source_limits else top_k
-        results = _apply_reranking(
+        results = _rerank_and_charge(
             query=enriched_query or query,
             results=results,
             reranker_config=reranker_config,
             final_top_k=rerank_top_k,
+            request_id=rid,
         )
-        _post_retrieval_charge("reranker_call", rid)
 
     # Final cut to top_k, enforcing per-source diversity limits when configured.
     # With no limits this is a plain top_k truncation (legacy behaviour).
@@ -1380,18 +1454,17 @@ def _execute_retrieval_pipeline(
         _post_retrieval_charge("metadata_enrichment", rid)
 
     if use_reranker and results:
-        _bill_retrieval_action("reranker_call", rid)
         # When per-source limits are active the reranker must only reorder, not
         # truncate — apply_source_limits performs the final cut below, and the
         # merged floor items must survive reranking.
         rerank_top_k = len(results) if has_source_limits else top_k
-        results = _apply_reranking(
+        results = _rerank_and_charge(
             query=enriched_query or query,
             results=results,
             reranker_config=reranker_config,
             final_top_k=rerank_top_k,
+            request_id=rid,
         )
-        _post_retrieval_charge("reranker_call", rid)
 
     # Final cut to top_k, enforcing per-source diversity limits when configured.
     # With no limits this is a plain top_k truncation (legacy behaviour).
@@ -3480,7 +3553,9 @@ def format_items_as_context(
                                 header += f" [{annotation}]"
                             item_text = f"{header} (content already shown above)"
                         elif annotation:
-                            item_text = f"[{_label(i)}] [{annotation}] (content already shown above)"
+                            item_text = (
+                                f"[{_label(i)}] [{annotation}] (content already shown above)"
+                            )
                         else:
                             item_text = f"[{_label(i)}] (content already shown above)"
                     else:

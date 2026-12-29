@@ -17,6 +17,7 @@ from celery.exceptions import Reject, Retry, SoftTimeLimitExceeded
 from sqlalchemy import text
 
 from agentic.llm.cost_accumulator import init_accumulator, install
+from agentic.outbound import check_model_identifier
 
 from ..db import db, AI_SCHEMA, commit_scoped_write
 from ..services import billing_port as billing
@@ -46,6 +47,15 @@ from ..services.sparse_retrieval import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _check_model_names(*models: object) -> None:
+    """Refuse a model name from a knowledge base's ``indexing_config`` that is
+    a URL: litellm calls such a name (e.g. ``huggingface/http://...``) as the
+    endpoint. Raises ``UnsafeModelIdentifierError`` (a ``ValueError``)."""
+    for model in models:
+        check_model_identifier(model)
+
 
 # The bound on how many times a single indexed_source may be executed once
 # claimed. ``indexed_sources.attempts`` is incremented by the atomic claim, so
@@ -1034,6 +1044,7 @@ async def run_indexing(
     chunk_size = indexing_config.get("chunk_size", CHUNK_EMBED_DEFAULT_CHUNK_SIZE)
     chunk_overlap = indexing_config.get("overlap", CHUNK_EMBED_DEFAULT_OVERLAP)
     embedding_model = indexing_config.get("embedding_model", CHUNK_EMBED_EMBEDDING_MODEL)
+    _check_model_names(embedding_model)
 
     logger.info(
         f"Indexing with chunk_size={chunk_size}, overlap={chunk_overlap}, model={embedding_model}"
@@ -1208,6 +1219,7 @@ async def _do_run_page_index_indexing(
     from agentic.knowledge.models import IndexingConfig
 
     model = indexing_config.get("model", PAGEINDEX_INDEXING_MODEL)
+    _check_model_names(model)
     if_add_node_summary = indexing_config.get("if_add_node_summary", "yes")
 
     logger.info(
@@ -1320,6 +1332,7 @@ async def run_full_document_indexing(
 
     summary_model = indexing_config.get("summary_model", FULLDOC_SUMMARY_MODEL)
     embedding_model = indexing_config.get("embedding_model", FULLDOC_EMBEDDING_MODEL)
+    _check_model_names(summary_model, embedding_model)
     reasoning_effort = indexing_config.get("reasoning_effort")
 
     logger.info(
@@ -1500,6 +1513,7 @@ async def _do_run_graph_index_indexing(
     model = indexing_config.get("model", GRAPHINDEX_INDEXING_MODEL)
     enrichment_model = indexing_config.get("enrichment_model", GRAPHINDEX_ENRICHMENT_MODEL)
     embedding_model = indexing_config.get("embedding_model", GRAPHINDEX_EMBEDDING_MODEL)
+    _check_model_names(model, enrichment_model, embedding_model)
     if_add_node_summary = indexing_config.get("if_add_node_summary", "yes")
 
     logger.info(
@@ -1736,6 +1750,7 @@ async def run_doc2json_indexing(
 
     extraction_model = indexing_config.get("extraction_model", DOC2JSON_EXTRACTION_MODEL)
     embedding_model = indexing_config.get("embedding_model", DOC2JSON_EMBEDDING_MODEL)
+    _check_model_names(extraction_model, embedding_model)
     window_size = indexing_config.get("window_size", DOC2JSON_DEFAULT_WINDOW_SIZE)
     window_overlap = indexing_config.get("window_overlap", DOC2JSON_DEFAULT_WINDOW_OVERLAP)
     json_schema = indexing_config.get("json_schema", {})
@@ -2791,6 +2806,7 @@ def reenrich_graph_references(
 
         enrichment_model = indexing_config.get("enrichment_model", GRAPHINDEX_ENRICHMENT_MODEL)
         embedding_model = indexing_config.get("embedding_model", GRAPHINDEX_EMBEDDING_MODEL)
+        _check_model_names(enrichment_model, embedding_model)
 
         store = GraphIndexStore(
             db_session=db.session,

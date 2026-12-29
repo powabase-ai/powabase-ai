@@ -7,11 +7,22 @@ from flask import Blueprint, jsonify, request
 from ..auth import require_service_role
 from ..db import db
 from ..models.tenant import Tool
+from ..services.outbound_urls import internal_url_error
 from ..tools.builtin import BUILTIN_TOOL_DEFINITIONS
 
 logger = logging.getLogger(__name__)
 
 tools_bp = Blueprint("tools", __name__, url_prefix="/api/tools")
+
+
+def _endpoint_error(config) -> str | None:
+    """Why a custom tool's ``config.endpoint`` may not be saved, or None.
+
+    The call itself is checked again when the tool runs; this is the clear 400.
+    """
+    if not isinstance(config, dict):
+        return None
+    return internal_url_error(config.get("endpoint"), "config.endpoint")
 
 
 @tools_bp.route("", methods=["POST"])
@@ -28,6 +39,10 @@ def create_tool():
             jsonify({"error": "name, description, type, and input_schema are required"}),
             400,
         )
+
+    endpoint_error = _endpoint_error(data.get("config"))
+    if endpoint_error:
+        return jsonify({"error": endpoint_error}), 400
 
     tool = Tool(
         name=name,
@@ -110,6 +125,9 @@ def update_tool(tool_id: str):
     if not tool:
         return jsonify({"error": "Tool not found"}), 404
     data = request.get_json()
+    endpoint_error = _endpoint_error(data.get("config"))
+    if endpoint_error:
+        return jsonify({"error": endpoint_error}), 400
     for field in ["name", "description", "input_schema", "config"]:
         if field in data:
             setattr(tool, field, data[field])

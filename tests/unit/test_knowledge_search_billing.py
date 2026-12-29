@@ -150,7 +150,7 @@ def test_execute_retrieval_pipeline_bills_reranker_when_invoked(
     )
     with (
         patch.object(knowledge_search, "_attach_enrichment_metadata", return_value=False),
-        patch.object(knowledge_search, "_apply_reranking", return_value=fake),
+        patch.object(knowledge_search, "_try_reranking", return_value=fake),
     ):
         knowledge_search._execute_retrieval_pipeline(
             db_session=MagicMock(),
@@ -168,6 +168,38 @@ def test_execute_retrieval_pipeline_bills_reranker_when_invoked(
     actions = [c["action"] for c in recording_billing.charges]
     assert "vector_search" in actions
     assert "reranker_call" in actions
+
+
+def test_execute_retrieval_pipeline_skips_reranker_charge_when_reranking_failed(
+    billing_env, monkeypatch, recording_billing
+):
+    """A reranker that did not answer (refused api_base, provider error) is
+    not charged; the first-stage results are kept."""
+    fake = _fake_results()
+    monkeypatch.setitem(
+        knowledge_search.CHUNK_RETRIEVER_MAP, "vector_search", _stub_retriever(fake)
+    )
+    with (
+        patch.object(knowledge_search, "_attach_enrichment_metadata", return_value=False),
+        patch.object(knowledge_search, "_try_reranking", return_value=None),
+    ):
+        out = knowledge_search._execute_retrieval_pipeline(
+            db_session=MagicMock(),
+            store=MagicMock(),
+            query="q",
+            top_k=5,
+            retrieval_method="vector_search",
+            indexing_config={},
+            retrieval_config={"reranker": {"model": "cohere/rerank-v3.5"}},
+            filter_metadata=None,
+            knowledge_base_id="kb-1",
+            request_id="req-rerank-failed",
+        )
+
+    actions = [c["action"] for c in recording_billing.charges]
+    assert "vector_search" in actions
+    assert "reranker_call" not in actions
+    assert out
 
 
 def test_execute_retrieval_pipeline_skips_reranker_charge_when_no_model(

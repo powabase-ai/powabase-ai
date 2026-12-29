@@ -57,6 +57,15 @@ _BYOK_PROVIDER_ALIAS = {
 # a provider it adds later is covered without a change here.
 _OPENAI_LIKE_PROVIDERS = frozenset({"berget", "lyceum"})
 
+# agentic's ExtractorRegistry reads "<provider>_base_url" entries of the
+# provider-key dict as endpoints (llamaparse_base_url, paddleocr_base_url,
+# lighton_base_url) and sends the document and the key there with plain
+# requests (redirects followed, no URL check). Those endpoints are operator
+# configuration only (LLAMAPARSE_BASE_URL, PADDLEOCR_BASE_URL and
+# LIGHTON_BASE_URL in the environment), so the resolver never returns such an
+# entry: this filter is what keeps a project from choosing them.
+_ENDPOINT_SUFFIX = "_base_url"
+
 
 def _is_openai_like(provider: str) -> bool:
     if provider in _OPENAI_LIKE_PROVIDERS:
@@ -114,6 +123,18 @@ def get_user_provider_keys_with_dropped() -> tuple[dict[str, str], list[str]]:
     bad_rows: list[AIProviderKey] = []
 
     for row in AIProviderKey.query.filter_by(is_valid=True).all():
+        if isinstance(row.provider, str) and row.provider.endswith(_ENDPOINT_SUFFIX):
+            # Not a key: agentic's extractors read "<name>_base_url" from this
+            # dict as the address to send the document (and the operator's
+            # key) to. The API stores only the providers it allows, so such a
+            # row was written to the table directly. Endpoints are operator
+            # configuration (env), never a project's.
+            logger.warning(
+                "Ignoring stored provider row %s: %r names an endpoint, not a key",
+                row.id,
+                row.provider,
+            )
+            continue
         try:
             out[row.provider] = decrypt_api_key(row.api_key_encrypted)
         except ValueError as exc:

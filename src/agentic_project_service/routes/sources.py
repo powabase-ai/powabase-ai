@@ -1,12 +1,10 @@
 """Source management routes for the project service."""
 
 import hashlib
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -14,6 +12,7 @@ import defusedxml.ElementTree as ET
 from urllib.parse import urlparse, urlunparse
 
 import httpx
+from agentic.outbound import SSRFError
 from flask import Blueprint, Response, jsonify, request
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +23,7 @@ from ..db import db, AI_SCHEMA
 from ..services.ai_provider_keys_resolver import get_all_user_provider_keys
 from ..services import billing_port as billing
 from ..services.external_api import firecrawl_api_base
+from ..services.outbound_urls import REFUSED_URL_MESSAGE, fetch, url_is_allowed
 from ..services.rate_limit import external_limiter
 from ..services.settings_registry import EXTRACTION_METHOD_CHOICES, get_setting
 from ..services.storage import (
@@ -467,24 +467,27 @@ def _normalize_url(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, ""))
 
 
+# Limits for the pages and sitemaps URL import reads itself. 50 MiB is the
+# sitemap protocol's own limit for one uncompressed sitemap file.
+_PAGE_MAX_BYTES = 10 * 1024 * 1024
+_SITEMAP_MAX_BYTES = 50 * 1024 * 1024
+_FETCH_TIMEOUT_S = 30
+_FETCH_DEADLINE_S = 60
+
+
 def _validate_url(url: str) -> bool:
-    """Check that a string is a valid http/https URL and not an internal address."""
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            return False
-        # Resolve all addresses (IPv4 + IPv6) and reject if any are private
-        addrinfos = socket.getaddrinfo(parsed.hostname, None)
-        for family, _, _, _, sockaddr in addrinfos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                return False
-    except socket.gaierror:
-        # DNS resolution failed — reject the URL
+    """Check that a string is an http/https URL whose host resolves only to
+    public addresses (or ones AGENTIC_OUTBOUND_ALLOW admits).
+
+    For filtering and a clear 400 only. The requests this module makes itself
+    (crawl fallback, sitemaps) go through ``safe_request``, which checks again
+    and pins the address. The page URLs it imports are fetched by Firecrawl,
+    which this check cannot pin: it is checked again before every hand-off
+    (tasks/url_extraction).
+    """
+    if not isinstance(url, str):
         return False
-    except Exception:
-        return False
-    return True
+    return url_is_allowed(url, log_label="url import")
 
 
 def _create_url_source(url: str) -> tuple[str, str, str]:
@@ -556,7 +559,14 @@ def _discover_urls_crawl(url: str, max_pages: int) -> list[str]:
                 resp.raise_for_status()
                 links = resp.json().get("links", [])
                 if links:
-                    return [u for u in links if _validate_url(u)][:max_pages]
+                    kept = [u for u in links if _validate_url(u)]
+                    if len(kept) < len(links):
+                        logger.info(
+                            "URL import (crawl): skipped %d of %d links (refused URLs)",
+                            len(links) - len(kept),
+                            len(links),
+                        )
+                    return kept[:max_pages]
         except Exception as e:
             status_code = getattr(getattr(e, "response", None), "status_code", None)
             if status_code in (401, 403):
@@ -575,48 +585,86 @@ def _discover_urls_crawl(url: str, max_pages: int) -> list[str]:
     else:
         logger.info("Firecrawl rate limited — skipping /map, using HTML fallback")
 
-    # Fallback: scrape page HTML and extract <a href>
+    # Fallback: scrape page HTML and extract <a href>. The URL and every
+    # redirect it answers with are the site's choice: safe_request checks each.
+    # A refused URL or redirect is raised (SSRFError): falling back to
+    # importing the URL would have Firecrawl follow that redirect itself.
     try:
-        with httpx.Client(timeout=30) as client:
-            resp = client.get(url, follow_redirects=True)
-            resp.raise_for_status()
-            html = resp.text
-        # Extract href values
-        href_re = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
-        base_parsed = urlparse(url)
-        found: list[str] = []
-        seen: set[str] = set()
-        for href in href_re.findall(html):
-            # Resolve relative URLs
-            if href.startswith("/"):
-                href = f"{base_parsed.scheme}://{base_parsed.netloc}{href}"
-            if not _validate_url(href):
-                continue
-            norm = _normalize_url(href)
-            if norm not in seen:
-                seen.add(norm)
-                found.append(href)
-            if len(found) >= max_pages:
-                break
-        return found
+        page = fetch(
+            "GET",
+            url,
+            max_bytes=_PAGE_MAX_BYTES,
+            timeout=_FETCH_TIMEOUT_S,
+            deadline_s=_FETCH_DEADLINE_S,
+            log_label="url import, crawl",
+        )
+        page.raise_for_status()
+        html = page.text  # a page cut at the size limit still has links
+    except SSRFError:
+        raise
     except Exception:
         logger.warning("HTML link fallback also failed", exc_info=True)
         return [url]  # At minimum, import the original URL
 
+    href_re = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
+    base_parsed = urlparse(url)
+    found: list[str] = []
+    seen: set[str] = set()
+    skipped = 0
+    for href in href_re.findall(html):
+        # Resolve relative URLs
+        if href.startswith("/"):
+            href = f"{base_parsed.scheme}://{base_parsed.netloc}{href}"
+        if not _validate_url(href):
+            skipped += 1
+            continue
+        norm = _normalize_url(href)
+        if norm not in seen:
+            seen.add(norm)
+            found.append(href)
+        if len(found) >= max_pages:
+            break
+    if skipped:
+        logger.info("URL import (crawl): skipped %d links (refused URLs)", skipped)
+    return found
+
 
 def _discover_urls_sitemap(url: str, max_pages: int) -> list[str]:
-    """Parse a sitemap XML (or sitemap index) and return discovered URLs."""
+    """Parse a sitemap XML (or sitemap index) and return discovered URLs.
+
+    Raises ``SSRFError`` when ``url`` itself, or a redirect it answers with,
+    is refused. A refused nested sitemap or page URL is skipped.
+    """
     urls: list[str] = []
     seen: set[str] = set()
+    skipped = [0]
 
     def _parse_sitemap(sitemap_url: str, depth: int = 0) -> None:
         if len(urls) >= max_pages or depth > 5:
             return
         try:
-            with httpx.Client(timeout=30) as client:
-                resp = client.get(sitemap_url, follow_redirects=True)
-                resp.raise_for_status()
-            root = ET.fromstring(resp.content)
+            # A sitemap names further sitemaps, and any of them can redirect:
+            # safe_request checks every URL and every hop.
+            sitemap = fetch(
+                "GET",
+                sitemap_url,
+                max_bytes=_SITEMAP_MAX_BYTES,
+                timeout=_FETCH_TIMEOUT_S,
+                deadline_s=_FETCH_DEADLINE_S,
+                log_label="url import, sitemap",
+            )
+            sitemap.raise_for_status()
+            if not sitemap.complete:
+                logger.warning(
+                    "Sitemap larger than %d bytes, skipped: %s", _SITEMAP_MAX_BYTES, sitemap_url
+                )
+                return
+            root = ET.fromstring(sitemap.body)
+        except SSRFError:
+            if depth == 0:
+                raise
+            skipped[0] += 1
+            return
         except Exception:
             logger.warning(f"Failed to fetch/parse sitemap: {sitemap_url}", exc_info=True)
             return
@@ -640,14 +688,20 @@ def _discover_urls_sitemap(url: str, max_pages: int) -> list[str]:
             loc_el = url_el.find(f"{ns}loc")
             if loc_el is not None and loc_el.text:
                 page_url = loc_el.text.strip()
+                if not _validate_url(page_url):
+                    skipped[0] += 1
+                    continue
                 norm = _normalize_url(page_url)
-                if norm not in seen and _validate_url(page_url):
-                    seen.add(norm)
-                    urls.append(page_url)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                urls.append(page_url)
                 if len(urls) >= max_pages:
                     return
 
     _parse_sitemap(url)
+    if skipped[0]:
+        logger.info("URL import (sitemap): skipped %d URLs (refused URLs)", skipped[0])
     return urls
 
 
@@ -677,36 +731,48 @@ def import_url():
     except (ValueError, TypeError):
         max_pages = max_pages_setting
 
+    skipped = 0
     try:
         if mode == "urls":
             raw_urls = data.get("urls")
             if not raw_urls or not isinstance(raw_urls, list):
                 return jsonify({"error": "urls must be a non-empty list"}), 400
-            # Validate, deduplicate, cap
+            # Validate, deduplicate, cap. A refused URL is skipped and counted
+            # (the response says how many); the reason is in the log.
             seen: set[str] = set()
             urls: list[str] = []
             for u in raw_urls:
                 if not isinstance(u, str) or not _validate_url(u):
+                    skipped += 1
                     continue
                 norm = _normalize_url(u)
-                if norm not in seen:
-                    seen.add(norm)
-                    urls.append(u)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                urls.append(u)
                 if len(urls) >= max_pages:
                     break
+            if skipped:
+                logger.info("URL import (urls): skipped %d refused URLs", skipped)
             if not urls:
+                if skipped:
+                    return jsonify({"error": f"No valid URLs provided: {REFUSED_URL_MESSAGE}"}), 400
                 return jsonify({"error": "No valid URLs provided"}), 400
 
         elif mode == "crawl":
             url = data.get("url")
-            if not url or not _validate_url(url):
+            if not url:
                 return jsonify({"error": "A valid url is required for crawl mode"}), 400
+            if not _validate_url(url):
+                return jsonify({"error": f"url: {REFUSED_URL_MESSAGE}"}), 400
             urls = _discover_urls_crawl(url, max_pages)
 
         elif mode == "sitemap":
             url = data.get("url")
-            if not url or not _validate_url(url):
+            if not url:
                 return jsonify({"error": "A valid sitemap url is required"}), 400
+            if not _validate_url(url):
+                return jsonify({"error": f"url: {REFUSED_URL_MESSAGE}"}), 400
             urls = _discover_urls_sitemap(url, max_pages)
             if not urls:
                 return jsonify({"error": "No URLs found in sitemap"}), 400
@@ -733,8 +799,16 @@ def import_url():
 
         db.session.commit()
 
-        return jsonify({"sources": sources_created, "count": len(sources_created)}), 201
+        body = {"sources": sources_created, "count": len(sources_created)}
+        if skipped:
+            body["skipped"] = skipped
+        return jsonify(body), 201
 
+    except SSRFError:
+        # The crawl or sitemap URL, or a redirect it answered with, was
+        # refused (the reason is in the log).
+        db.session.rollback()
+        return jsonify({"error": f"url: {REFUSED_URL_MESSAGE}"}), 400
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:

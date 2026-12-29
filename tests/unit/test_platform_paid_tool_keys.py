@@ -13,12 +13,22 @@ per-project settings. These tests pin that contract end-to-end:
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
 
 from agentic_project_service.tools.builtin import (
     code_execute_handler,
     web_scrape_handler,
     web_search_handler,
 )
+
+from ._outbound_helpers import PUBLIC_IP, install_fake_dns
+
+
+@pytest.fixture(autouse=True)
+def _offline_dns(monkeypatch):
+    """example.com resolves to a public address without a real DNS lookup
+    (the URL checks resolve every URL these tests pass)."""
+    install_fake_dns(monkeypatch).add("example.com", PUBLIC_IP)
 
 
 class TestSettingsRegistryDoesNotExposePlatformKeys:

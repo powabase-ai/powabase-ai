@@ -32,6 +32,15 @@ import pytest
 from agentic_project_service.services import billing_port
 from tests.support.billing import RecordingBillingAdapter
 
+from ._outbound_helpers import PUBLIC_IP, install_fake_dns
+
+
+@pytest.fixture(autouse=True)
+def _offline_dns(monkeypatch):
+    """example.com resolves to a public address without a real DNS lookup
+    (the URL checks resolve every URL these tests pass)."""
+    install_fake_dns(monkeypatch).add("example.com", PUBLIC_IP)
+
 
 TASKS_DIR = Path(__file__).resolve().parents[2] / "src" / "agentic_project_service" / "tasks"
 
