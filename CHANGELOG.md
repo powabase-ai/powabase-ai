@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.25.0](https://github.com/powabase-ai/powabase-ai/compare/v0.24.0...v0.25.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* saved URLs that resolve to internal or non-public addresses (or do not resolve) are refused or skipped unless AGENTIC_OUTBOUND_ALLOW admits them; workflow code blocks stop running unless AGENTIC_CODE_BLOCKS_ENABLED=true is set on the API and the worker; PADDLEOCR_BASE_URL / LIGHTON_BASE_URL / LLAMAPARSE_BASE_URL provider rows are ignored. See "Upgrade notes" in the README.
+
+### Features
+
+* check URLs a project, an end user or a model chooses before the service requests them; code blocks off by default ([#169](https://github.com/powabase-ai/powabase-ai/issues/169)) ([dad46b6](https://github.com/powabase-ai/powabase-ai/commit/dad46b6336cb71d8088bafd90ebadebca0b5d64c))
+
 ## [0.24.0](https://github.com/powabase-ai/powabase-ai/compare/v0.23.3...v0.24.0) (2026-12-22)
 
 
